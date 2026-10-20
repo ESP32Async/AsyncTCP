@@ -368,6 +368,15 @@ static SimpleIntrusiveList<lwip_tcp_event_packet_t> _async_queue;
 static TaskHandle_t _async_service_task_handle = NULL;
 
 /*
+  A name lookup in flight.  LwIP owns it until it answers; until then the client points at
+  it, and it back at the client.  Abandoning or superseding the lookup, in LwIP context,
+  clears both, so the answer never reaches a client that may since have been destroyed.
+*/
+struct dns_lookup {
+  AsyncClientImpl *client;
+};
+
+/*
   Client implementation, held by shared_ptr.
 
   The AsyncClient facade is created and destroyed by the application, but LwIP and the
@@ -379,8 +388,8 @@ static TaskHandle_t _async_service_task_handle = NULL;
   being called, ensuring that any captures remain alive until the callback completes,
   even if the AsyncClient object is destroyed.
 
-  The context passed to LwIP callbacks are deliberately not owners -- instead this class
-  owns them and ensures that all are released before destruction.
+  The contexts passed to LwIP are deliberately not owners, and each is cleared before
+  destruction.
 
   _facade is nulled when the application's object is destroyed.  Callback dispatch is
   always gated on it, so a detached implementation runs no user code and any leftover
@@ -399,8 +408,8 @@ public:
   */
   tcp_pcb *_pcb;
   uint16_t _connect_port;
-  std::weak_ptr<AsyncClientImpl> *_dns_token;  // non-owning pointer to the most recent DNS lookup token
-  bool _dispose_owed;                          // a terminal notification is owed to the application
+  dns_lookup *_dns_token;  // the lookup in flight, if any
+  bool _dispose_owed;      // a terminal notification is owed to the application
 
   /*
     Not synchronized.  The handlers are installed by the application before it connects
@@ -854,7 +863,8 @@ static void _reset_tcp_callbacks(tcp_pcb *pcb, AsyncClientImpl *client) {
 
 //  Stand down any outstanding name lookup.  Run in LwIP context to ensure atomicity with the tcp_dns_found() callback.
 static void _abandon_resolve(AsyncClientImpl *client) {
-  if (client) {
+  if (client && client->_dns_token) {
+    client->_dns_token->client = nullptr;
     client->_dns_token = nullptr;
   }
 }
@@ -986,16 +996,10 @@ void AsyncTCP_detail::tcp_dns_found(const char *name, const ip_addr_t *ipaddr, v
   // ets_printf("+DNS: name=%s ipaddr=0x%08x arg=%x\n", name, ipaddr, arg);
   // 'name' points into LwIP's DNS table, which the next lookup recycles; don't keep it.
   (void)name;
-  // Adopt ownership of the callback state from the argument passed by LwIP.
-  std::unique_ptr<std::weak_ptr<AsyncClientImpl>> callback_state(reinterpret_cast<std::weak_ptr<AsyncClientImpl> *>(arg));
-  // Validate that our client still exists.
-  auto client = callback_state->lock();
+  // Adopt ownership of the lookup from the argument passed by LwIP.
+  std::unique_ptr<dns_lookup> lookup(reinterpret_cast<dns_lookup *>(arg));
+  AsyncClientImpl *client = lookup->client;
   if (!client) {
-    return;  // the implementation was destroyed while the lookup was in flight
-  }
-
-  // Validate that we're the most recent DNS lookup for this client.
-  if (client->_dns_token != callback_state.get()) {
     return;  // close(), abort() or a newer lookup superseded this query
   }
   const uint16_t port = client->_connect_port;
@@ -1010,13 +1014,13 @@ void AsyncTCP_detail::tcp_dns_found(const char *name, const ip_addr_t *ipaddr, v
   const bool resolved = (ipaddr != nullptr) && !ip_addr_isany_val(*ipaddr);
 
   // Start the connection right away; we're already in LwIP context
-  if (resolved && _tcp_connect_in_context(client.get(), ipaddr, port) == ERR_OK) {
+  if (resolved && _tcp_connect_in_context(client, ipaddr, port) == ERR_OK) {
     return;
   }
 
   // The original DNS-based connect() reported "success" to the caller, so we must notify
   // them of the failure.  Queue an error event packet.
-  lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_ERROR, client};
+  lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_ERROR, client->shared_from_this()};
   if (!e) {
     async_tcp_log_e("Failed to allocate event packet");
     return;
@@ -1241,22 +1245,22 @@ bool AsyncClientImpl::connect(const char *host, uint16_t port) {
   // it's not really wedged, LwIP guarantees a return, but the timeouts might be longer
   // than a client might expect.
   // To avoid this leak, we allocate a unique "lookup context" for each request, and
-  // validate it when the request completes.  Ownership of the context lives in the
+  // disown it if the request is superseded.  Ownership of the context lives in the
   // LwIP DNS callback once triggered.
-  std::unique_ptr<std::weak_ptr<AsyncClientImpl>> callback_state(new (std::nothrow) std::weak_ptr<AsyncClientImpl>(shared_from_this()));
+  std::unique_ptr<dns_lookup> callback_state(new (std::nothrow) dns_lookup{this});
   if (!callback_state) {
     async_tcp_log_e("Failed to allocate the lookup context");
     return false;
   }
 
   // Start the lookup and publish its token as one transaction.  LwIP answers on its own
-  // thread, so a token published after dns_gethostbyname() returns can arrive too late: the
-  // callback finds no token, concludes it has been superseded, and drops an answer the caller
-  // is still waiting for - leaving connect() having reported success that never resolves.
-  std::weak_ptr<AsyncClientImpl> *token = callback_state.get();
+  // thread, so a token published after dns_gethostbyname() returns could point at a lookup
+  // the answer has already freed.
+  dns_lookup *token = callback_state.get();
   const err_t err = with_tcp_core_lock([&]() -> err_t {
-    // Supersedes any lookup already outstanding; that one will find the token moved on.
+    // Supersedes any lookup already outstanding; that one will find itself disowned.
     if (_dns_token) {
+      _dns_token->client = nullptr;
       // The displaced lookup will never report, so its obligation dies with it rather than
       // passing to this attempt - which may answer from cache and never arm one of its own,
       // and would then refuse itself on a notice nobody can ever deliver.
