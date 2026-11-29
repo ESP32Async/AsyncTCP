@@ -457,9 +457,9 @@ extern "C" err_t dns_gethostbyname(const char *hostname, ip_addr_t *addr, dns_fo
     return ERR_OK;
   }
   if (g_faults.dns_result == ERR_INPROGRESS && g_faults.dns_fails_inside_the_call) {
-    // dns_enqueue() -> dns_call_found(NULL); the task, on another core, need not wait.
+    // dns_enqueue() -> dns_call_found(NULL).  The task, on another core, can take the answer
+    // at once, but not deliver it: that waits on the LwIP lock the caller holds.
     found(hostname, nullptr, callback_arg);
-    asynctcp_test_pump();
     return ERR_INPROGRESS;
   }
   if (g_faults.dns_result == ERR_INPROGRESS) {
