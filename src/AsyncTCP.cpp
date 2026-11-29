@@ -1116,16 +1116,19 @@ AsyncClient::AsyncClient(std::shared_ptr<AsyncClientImpl> impl) : _impl(std::mov
 }
 
 AsyncClient::~AsyncClient() {
-  if (!_impl) {
+  // Given up first, so the onDisconnect the close below runs cannot connect again: nothing
+  // could report that connection.
+  std::shared_ptr<AsyncClientImpl> impl = std::move(_impl);
+  if (!impl) {
     return;
   }
   // Unconditional, because whether there is anything to close is not knowable from here -
   // _pcb and the lookup token are both written by the LwIP thread, and a name lookup can
   // still turn into a bound pcb after we have looked.
-  _impl->close();
+  impl->close();
   // Detach: queued events and LwIP callbacks may still reach the implementation, but
   // must not run user code against a facade that no longer exists.
-  _impl->_facade = nullptr;
+  impl->_facade = nullptr;
 }
 
 /*

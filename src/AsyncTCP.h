@@ -81,9 +81,10 @@ public:
   AsyncClient(tcp_pcb *pcb = 0);
   ~AsyncClient();
 
-  // False if the client could not be allocated.  It then never connects; connect() returns
-  // false, and the callback setters, close(), abort() and the destructor are safe but have
-  // unspecified effect.  Every other method requires a valid client.
+  // False if the client could not be allocated, or once its destructor has begun.  An invalid
+  // client never connects: connect() returns false, and the callback setters, close(), abort()
+  // and the destructor are safe but have unspecified effect.  Every other method requires a
+  // valid client.
   bool valid() const {
     return _impl != nullptr;
   }
@@ -249,7 +250,8 @@ public:
 
   // set callback - on successful connect
   void onConnect(AcConnectHandler cb, void *arg = 0);
-  // set callback - disconnected
+  // set callback - disconnected.  If the destructor ends the connection, this runs from inside
+  // it, with valid() already false: the callback can tell the client is being destroyed.
   void onDisconnect(AcConnectHandler cb, void *arg = 0);
   // set callback - ack received
   void onAck(AcAckHandler cb, void *arg = 0);
