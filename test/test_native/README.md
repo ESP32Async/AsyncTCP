@@ -319,7 +319,7 @@ faults().close_result = ERR_MEM;    // tcp_close() fails, pcb stays allocated
 faults().write_result = ERR_MEM;
 faults().dns_result = ERR_INPROGRESS;  // or ERR_OK / an error
 faults().dns_addr = 0x0A000005;        // used when dns_result == ERR_OK
-faults().dns_fails_inside_the_call = true;  // with ERR_INPROGRESS: answers NULL, runs the task, then returns
+faults().dns_fails_inside_the_call = true;  // with ERR_INPROGRESS: answers NULL, then returns
 ```
 
 `mockrtos::faults()` does the same for FreeRTOS:

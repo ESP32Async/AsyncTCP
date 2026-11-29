@@ -82,8 +82,7 @@ struct Faults {
   bool listen_returns_null = false;
   err_t dns_result = 0;   // ERR_OK (immediate), ERR_INPROGRESS, or an error
   uint32_t dns_addr = 0;  // address returned for an immediate ERR_OK lookup
-  // With ERR_INPROGRESS: answers NULL, and lets the async task run, before returning --
-  // as lwIP with no DNS server does, with the task on another core.
+  // With ERR_INPROGRESS: answers NULL before returning, as lwIP with no DNS server does.
   bool dns_fails_inside_the_call = false;
   // tcpip_init() hasn't run, so on a target tcpip_api_call() and the core lock assert.
   // Counted here instead, in calls_before_start().
