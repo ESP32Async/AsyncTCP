@@ -51,10 +51,6 @@ extern "C" {
 #define CONFIG_ASYNC_TCP_PRIORITY 10
 #endif
 
-#ifndef CONFIG_ASYNC_TCP_QUEUE_SIZE
-#define CONFIG_ASYNC_TCP_QUEUE_SIZE 64
-#endif
-
 #ifndef CONFIG_ASYNC_TCP_MAX_ACK_TIME
 #define CONFIG_ASYNC_TCP_MAX_ACK_TIME 5000
 #endif
@@ -80,6 +76,14 @@ class AsyncClient {
 public:
   AsyncClient(tcp_pcb *pcb = 0);
   ~AsyncClient();
+
+  // False if the client could not be allocated, or once its destructor has begun.  An invalid
+  // client never connects: connect() returns false, and the callback setters, close(), abort()
+  // and the destructor are safe but have unspecified effect.  Every other method requires a
+  // valid client.
+  bool valid() const {
+    return _impl != nullptr;
+  }
 
   // Noncopyable
   AsyncClient(const AsyncClient &) = delete;
@@ -201,6 +205,7 @@ public:
   // no ACK timeout for the send() call in milliseconds
   void setAckTimeout(uint32_t timeout);
 
+  // applies to the open connection only; not kept across connect()
   void setNoDelay(bool nodelay) const;
   bool getNoDelay();
 
@@ -242,7 +247,8 @@ public:
 
   // set callback - on successful connect
   void onConnect(AcConnectHandler cb, void *arg = 0);
-  // set callback - disconnected
+  // set callback - disconnected.  If the destructor ends the connection, this runs from inside
+  // it, with valid() already false: the callback can tell the client is being destroyed.
   void onDisconnect(AcConnectHandler cb, void *arg = 0);
   // set callback - ack received
   void onAck(AcAckHandler cb, void *arg = 0);
@@ -280,10 +286,10 @@ protected:
   // because destroying a facade closes it and closing is a transaction.
   explicit AsyncClient(std::shared_ptr<AsyncClientImpl> impl);
 
-  // Every scrap of state lives in the implementation object, which outlives this
-  // facade: queued events share ownership of it.  That keeps the callbacks themselves
-  // alive for the duration of a call, so destroying an AsyncClient from inside one of
-  // its own callbacks is safe.
+  // Every scrap of state lives in the implementation object, which can outlive this
+  // facade: the async task takes over this reference if it still has the implementation.
+  // That keeps the callbacks themselves alive for the duration of a call, so destroying an
+  // AsyncClient from inside one of its own callbacks is safe.
   std::shared_ptr<AsyncClientImpl> _impl;
 };
 
@@ -298,6 +304,11 @@ public:
 #endif
   AsyncServer(uint16_t port);
   ~AsyncServer();
+
+  // False if the server could not be allocated.  It then never listens.
+  bool valid() const {
+    return _impl != nullptr;
+  }
 
   // Noncopyable: the implementation holds one back-pointer, so a second facade sharing it
   // would leave one of them unreachable from it.
