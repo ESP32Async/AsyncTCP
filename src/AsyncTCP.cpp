@@ -61,6 +61,7 @@
 static unsigned long millis() {
   return (unsigned long)(esp_timer_get_time() / 1000ULL);
 }
+[[maybe_unused]]
 static unsigned long micros() {
   return static_cast<unsigned long>(esp_timer_get_time());
 }
