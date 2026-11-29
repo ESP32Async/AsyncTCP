@@ -60,6 +60,7 @@ static void makeRequest() {
 
   if (!client->connect(HOST, PORT)) {
     ESP_LOGE(TAG, "connection failed");
+    delete client;
     client_running = false;
   }
 }
