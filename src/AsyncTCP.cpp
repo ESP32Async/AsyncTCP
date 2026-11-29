@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <memory>
+#include <new>
 #include <type_traits>
 
 /**
@@ -270,14 +272,14 @@ class queue_mutex_guard {
 
 public:
   // For paths that can only run once _start_async_task() has succeeded.
-  inline queue_mutex_guard() : holds_mutex(xSemaphoreTake(_async_queue_mutex, portMAX_DELAY)){};
+  ASYNCTCP_ALWAYS_INLINE queue_mutex_guard() : holds_mutex(xSemaphoreTake(_async_queue_mutex, portMAX_DELAY)) {};
   // For paths that can run before it ever has: takes nothing if the mutex was never created,
   // in which case nothing can have been queued and no task is reading.
   enum if_created_t {
     if_created
   };
-  inline explicit queue_mutex_guard(if_created_t) : holds_mutex(_async_queue_mutex && xSemaphoreTake(_async_queue_mutex, portMAX_DELAY)){};
-  inline ~queue_mutex_guard() {
+  ASYNCTCP_ALWAYS_INLINE explicit queue_mutex_guard(if_created_t) : holds_mutex(_async_queue_mutex && xSemaphoreTake(_async_queue_mutex, portMAX_DELAY)){};
+  ASYNCTCP_ALWAYS_INLINE ~queue_mutex_guard() {
     if (holds_mutex) {
       xSemaphoreGive(_async_queue_mutex);
     }
@@ -286,10 +288,93 @@ public:
     return holds_mutex;
   };
 };
+
+/**
+ * make_shared_nothrow - nonthrowing shared_ptr construction
+ *
+ * std::make_shared cannot report allocation failure without exceptions.  Instead, allocate
+ * the storage up front and hand it to std::allocate_shared, so the library still builds its
+ * own control block and object together, and failure is reported before anything is built.
+ *
+ * The storage is sized from libstdc++'s control block type, so it is exact; allocate()
+ * checks that this is the type the library actually requests.  The allocator stored in the
+ * block is empty, so the block is the same size as make_shared's.  The copy that allocates
+ * is built from a reference to the caller's request, which is how it finds the storage.
+ */
+template<typename T> struct prealloc_tag;
+template<typename U, typename T> struct prealloc_alloc;
+template<typename U, typename T> using prealloc_rebind = typename std::conditional<std::is_same<U, T>::value, prealloc_tag<T>, prealloc_alloc<U, T>>::type;
+#if defined(__GLIBCXX__)
+template<typename T> using prealloc_block = std::_Sp_counted_ptr_inplace<T, prealloc_tag<T>, __gnu_cxx::__default_lock_policy>;
+#else
+#error "This C++ stdlib is not supported yet; please define prealloc_block as the in-place control block type"
+#endif
+
+// Deallocation tag - stored in control block, 0 bytes size
+template<typename T> struct prealloc_tag {
+  using value_type = T;
+  // Rebinding to any other type promotes to a prealloc_alloc.
+  // This allows us to store 0 bytes in the control block, but supply the actual storage to allocate_shared
+  template<typename U> struct rebind {
+    using other = prealloc_rebind<U, T>;
+  };
+  T *allocate(size_t);  // never called
+  void deallocate(T *p, size_t) {
+    delete[] reinterpret_cast<char *>(p);
+  }
+};
+
+// Subclass of the above that stores the buffer.  Allows us to upcast to the 0-byte type.
+template<typename T> struct prealloc_request : prealloc_tag<T> {
+  char *buf;
+};
+
+// Actual allocation implementation, constructed via prealloc_rebind around a prealloc_tag
+// Essentially promotes the prealloc_request to a full allocator for the control block; origin
+// is assumed to be a reference to an underlying prealloc_request that was previously allocated
+// by make_shared_nothrow.
+// During deallocation, we can simply delete the buffer as we are directly passed the pointer.
+template<typename U, typename T> struct prealloc_alloc {
+  using value_type = U;
+  template<typename V> struct rebind {
+    using other = prealloc_rebind<V, T>;
+  };
+  const prealloc_tag<T> *origin;  // only a prealloc_request when allocating
+  prealloc_alloc(const prealloc_tag<T> &tag) : origin(&tag) {}
+  U *allocate(size_t) {
+    static_assert(std::is_same<U, prealloc_block<T>>::value, "storage was sized for a different control block");
+    return reinterpret_cast<U *>(static_cast<const prealloc_request<T> *>(origin)->buf);
+  }
+  void deallocate(U *p, size_t) {
+    delete[] reinterpret_cast<char *>(p);
+  }
+};
+
+// make_shared_nothrow
+// Nonthrowing version of make_shared: returns an empty shared_ptr if the allocation fails.
+// Like `make_shared`, uses a single, correctly-sized allocation for control block and object in one transaction.
+template<typename T, typename... Args> std::shared_ptr<T> make_shared_nothrow(Args &&...args) {
+  static_assert(alignof(prealloc_block<T>) <= alignof(std::max_align_t), "overaligned control block");
+  prealloc_request<T> request;
+  request.buf = new (std::nothrow) char[sizeof(prealloc_block<T>)];
+  if (!request.buf) {
+    return nullptr;
+  }
+  return std::allocate_shared<T>(static_cast<const prealloc_tag<T> &>(request), std::forward<Args>(args)...);
+}
 }  // anonymous namespace
 
 static SimpleIntrusiveList<lwip_tcp_event_packet_t> _async_queue;
 static TaskHandle_t _async_service_task_handle = NULL;
+
+/*
+  A name lookup in flight.  LwIP owns it until it answers; until then the client points at
+  it, and it back at the client.  Abandoning or superseding the lookup, in LwIP context,
+  clears both, so the answer never reaches a client that may since have been destroyed.
+*/
+struct dns_lookup {
+  AsyncClientImpl *client;
+};
 
 /*
   Client implementation, held by shared_ptr.
@@ -303,8 +388,8 @@ static TaskHandle_t _async_service_task_handle = NULL;
   being called, ensuring that any captures remain alive until the callback completes,
   even if the AsyncClient object is destroyed.
 
-  The context passed to LwIP callbacks are deliberately not owners -- instead this class
-  owns them and ensures that all are released before destruction.
+  The contexts passed to LwIP are deliberately not owners, and each is cleared before
+  destruction.
 
   _facade is nulled when the application's object is destroyed.  Callback dispatch is
   always gated on it, so a detached implementation runs no user code and any leftover
@@ -323,8 +408,8 @@ public:
   */
   tcp_pcb *_pcb;
   uint16_t _connect_port;
-  std::weak_ptr<AsyncClientImpl> *_dns_token;  // non-owning pointer to the most recent DNS lookup token
-  bool _dispose_owed;                          // a terminal notification is owed to the application
+  dns_lookup *_dns_token;  // the lookup in flight, if any
+  bool _dispose_owed;      // a terminal notification is owed to the application
 
   /*
     Not synchronized.  The handlers are installed by the application before it connects
@@ -778,7 +863,8 @@ static void _reset_tcp_callbacks(tcp_pcb *pcb, AsyncClientImpl *client) {
 
 //  Stand down any outstanding name lookup.  Run in LwIP context to ensure atomicity with the tcp_dns_found() callback.
 static void _abandon_resolve(AsyncClientImpl *client) {
-  if (client) {
+  if (client && client->_dns_token) {
+    client->_dns_token->client = nullptr;
     client->_dns_token = nullptr;
   }
 }
@@ -910,16 +996,10 @@ void AsyncTCP_detail::tcp_dns_found(const char *name, const ip_addr_t *ipaddr, v
   // ets_printf("+DNS: name=%s ipaddr=0x%08x arg=%x\n", name, ipaddr, arg);
   // 'name' points into LwIP's DNS table, which the next lookup recycles; don't keep it.
   (void)name;
-  // Adopt ownership of the callback state from the argument passed by LwIP.
-  std::unique_ptr<std::weak_ptr<AsyncClientImpl>> callback_state(reinterpret_cast<std::weak_ptr<AsyncClientImpl> *>(arg));
-  // Validate that our client still exists.
-  auto client = callback_state->lock();
+  // Adopt ownership of the lookup from the argument passed by LwIP.
+  std::unique_ptr<dns_lookup> lookup(reinterpret_cast<dns_lookup *>(arg));
+  AsyncClientImpl *client = lookup->client;
   if (!client) {
-    return;  // the implementation was destroyed while the lookup was in flight
-  }
-
-  // Validate that we're the most recent DNS lookup for this client.
-  if (client->_dns_token != callback_state.get()) {
     return;  // close(), abort() or a newer lookup superseded this query
   }
   const uint16_t port = client->_connect_port;
@@ -934,13 +1014,13 @@ void AsyncTCP_detail::tcp_dns_found(const char *name, const ip_addr_t *ipaddr, v
   const bool resolved = (ipaddr != nullptr) && !ip_addr_isany_val(*ipaddr);
 
   // Start the connection right away; we're already in LwIP context
-  if (resolved && _tcp_connect_in_context(client.get(), ipaddr, port) == ERR_OK) {
+  if (resolved && _tcp_connect_in_context(client, ipaddr, port) == ERR_OK) {
     return;
   }
 
   // The original DNS-based connect() reported "success" to the caller, so we must notify
   // them of the failure.  Queue an error event packet.
-  lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_ERROR, client};
+  lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_ERROR, client->shared_from_this()};
   if (!e) {
     async_tcp_log_e("Failed to allocate event packet");
     return;
@@ -1016,18 +1096,21 @@ AsyncClientImpl::~AsyncClientImpl() {
   ASYNCTCP_ASSERT(!_pcb);
 }
 
-AsyncClient::AsyncClient(tcp_pcb *pcb) : _impl(std::make_shared<AsyncClientImpl>(this)) {
+AsyncClient::AsyncClient(tcp_pcb *pcb) : _impl(make_shared_nothrow<AsyncClientImpl>(this)) {
   if (pcb) {
     // The pcb's callbacks queue events, so the task must be there to take them.
-    if (_start_async_task()) {
-      _impl->_adopt(pcb);
-    } else {
-      // The pcb is ours, and nothing could deliver its events.  Close rather than abort:
-      // in an accept callback, only the callback's return value can report ERR_ABRT.
+    if (!_impl) {
+      async_tcp_log_e("failed to allocate client");
+    } else if (!_start_async_task()) {
       async_tcp_log_e("failed to start task");
-      if (tcp_close(pcb) != ERR_OK) {
-        async_tcp_log_e("failed to close pcb");
-      }
+    } else {
+      _impl->_adopt(pcb);
+      return;
+    }
+    // The pcb is ours, and nothing could deliver its events.  Close rather than abort:
+    // in an accept callback, only the callback's return value can report ERR_ABRT.
+    if (tcp_close(pcb) != ERR_OK) {
+      async_tcp_log_e("failed to close pcb");
     }
   }
 }
@@ -1037,13 +1120,19 @@ AsyncClient::AsyncClient(std::shared_ptr<AsyncClientImpl> impl) : _impl(std::mov
 }
 
 AsyncClient::~AsyncClient() {
+  // Given up first, so the onDisconnect the close below runs cannot connect again: nothing
+  // could report that connection.
+  std::shared_ptr<AsyncClientImpl> impl = std::move(_impl);
+  if (!impl) {
+    return;
+  }
   // Unconditional, because whether there is anything to close is not knowable from here -
   // _pcb and the lookup token are both written by the LwIP thread, and a name lookup can
   // still turn into a bound pcb after we have looked.
-  _impl->close();
+  impl->close();
   // Detach: queued events and LwIP callbacks may still reach the implementation, but
   // must not run user code against a facade that no longer exists.
-  _impl->_facade = nullptr;
+  impl->_facade = nullptr;
 }
 
 /*
@@ -1156,22 +1245,22 @@ bool AsyncClientImpl::connect(const char *host, uint16_t port) {
   // it's not really wedged, LwIP guarantees a return, but the timeouts might be longer
   // than a client might expect.
   // To avoid this leak, we allocate a unique "lookup context" for each request, and
-  // validate it when the request completes.  Ownership of the context lives in the
+  // disown it if the request is superseded.  Ownership of the context lives in the
   // LwIP DNS callback once triggered.
-  std::unique_ptr<std::weak_ptr<AsyncClientImpl>> callback_state(new (std::nothrow) std::weak_ptr<AsyncClientImpl>(shared_from_this()));
+  std::unique_ptr<dns_lookup> callback_state(new (std::nothrow) dns_lookup{this});
   if (!callback_state) {
     async_tcp_log_e("Failed to allocate the lookup context");
     return false;
   }
 
   // Start the lookup and publish its token as one transaction.  LwIP answers on its own
-  // thread, so a token published after dns_gethostbyname() returns can arrive too late: the
-  // callback finds no token, concludes it has been superseded, and drops an answer the caller
-  // is still waiting for - leaving connect() having reported success that never resolves.
-  std::weak_ptr<AsyncClientImpl> *token = callback_state.get();
+  // thread, so a token published after dns_gethostbyname() returns could point at a lookup
+  // the answer has already freed.
+  dns_lookup *token = callback_state.get();
   const err_t err = with_tcp_core_lock([&]() -> err_t {
-    // Supersedes any lookup already outstanding; that one will find the token moved on.
+    // Supersedes any lookup already outstanding; that one will find itself disowned.
     if (_dns_token) {
+      _dns_token->client = nullptr;
       // The displaced lookup will never report, so its obligation dies with it rather than
       // passing to this attempt - which may answer from cache and never arm one of its own,
       // and would then refuse itself on a notice nobody can ever deliver.
@@ -1861,35 +1950,40 @@ const char *AsyncClientImpl::stateToString() const {
 /*
  * AsyncClient - the application-facing facade.
  *
- * Every method below forwards to the reference-counted implementation.  _impl is never
- * null for a live AsyncClient: it is created in the constructor and only released in
- * the destructor.
+ * Every method below forwards to the reference-counted implementation.  _impl is null only
+ * if it could not be allocated.  Such a client can never connect, so only the methods used
+ * before connecting, and to clean up, check for it.
  */
 
 bool AsyncClient::connect(ip_addr_t addr, uint16_t port) {
-  return _impl->connect(addr, port);
+  return _impl && _impl->connect(addr, port);
 }
 
 bool AsyncClient::connect(const char *host, uint16_t port) {
-  return _impl->connect(host, port);
+  return _impl && _impl->connect(host, port);
 }
 
 #ifdef ARDUINO
 bool AsyncClient::connect(const IPAddress &ip, uint16_t port) {
-  return _impl->connect(ip, port);
+  return _impl && _impl->connect(ip, port);
 }
 #if LWIP_IPV6 && ESP_IDF_VERSION_MAJOR < 5
 bool AsyncClient::connect(const IPv6Address &ip, uint16_t port) {
-  return _impl->connect(ip, port);
+  return _impl && _impl->connect(ip, port);
 }
 #endif
 #endif
 
 void AsyncClient::close() {
-  _impl->close();
+  if (_impl) {
+    _impl->close();
+  }
 }
 
 int8_t AsyncClient::abort() {
+  if (!_impl) {
+    return ERR_CONN;
+  }
   return _impl->abort();
 }
 
@@ -2061,50 +2155,66 @@ tcp_pcb *AsyncClient::pcb() {
 }
 
 void AsyncClient::onConnect(AcConnectHandler cb, void *arg) {
-  _impl->_connect_cb = cb;
-  _impl->_connect_cb_arg = arg;
+  if (_impl) {
+    _impl->_connect_cb = cb;
+    _impl->_connect_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onDisconnect(AcConnectHandler cb, void *arg) {
-  _impl->_discard_cb = cb;
-  _impl->_discard_cb_arg = arg;
+  if (_impl) {
+    _impl->_discard_cb = cb;
+    _impl->_discard_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onAck(AcAckHandler cb, void *arg) {
-  _impl->_sent_cb = cb;
-  _impl->_sent_cb_arg = arg;
+  if (_impl) {
+    _impl->_sent_cb = cb;
+    _impl->_sent_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onError(AcErrorHandler cb, void *arg) {
-  _impl->_error_cb = cb;
-  _impl->_error_cb_arg = arg;
+  if (_impl) {
+    _impl->_error_cb = cb;
+    _impl->_error_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onData(AcDataHandler cb, void *arg) {
-  _impl->_recv_cb = cb;
-  _impl->_recv_cb_arg = arg;
+  if (_impl) {
+    _impl->_recv_cb = cb;
+    _impl->_recv_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onPacket(AcPacketHandler cb, void *arg) {
-  _impl->_pb_cb = cb;
-  _impl->_pb_cb_arg = arg;
+  if (_impl) {
+    _impl->_pb_cb = cb;
+    _impl->_pb_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onTimeout(AcTimeoutHandler cb, void *arg) {
-  _impl->_timeout_cb = cb;
-  _impl->_timeout_cb_arg = arg;
+  if (_impl) {
+    _impl->_timeout_cb = cb;
+    _impl->_timeout_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onPoll(AcConnectHandler cb, void *arg) {
-  _impl->_poll_cb = cb;
-  _impl->_poll_cb_arg = arg;
+  if (_impl) {
+    _impl->_poll_cb = cb;
+    _impl->_poll_cb_arg = arg;
+  }
 }
 
 /*
   Async TCP Server
  */
 
-AsyncServer::AsyncServer(ip_addr_t addr, uint16_t port) : _impl(std::make_shared<AsyncServerImpl>(this, addr, port)) {}
+AsyncServer::AsyncServer(ip_addr_t addr, uint16_t port) : _impl(make_shared_nothrow<AsyncServerImpl>(this, addr, port)) {}
 
 #ifdef ARDUINO
 AsyncServer::AsyncServer(IPAddress addr, uint16_t port) {
@@ -2119,7 +2229,7 @@ AsyncServer::AsyncServer(IPAddress addr, uint16_t port) {
 #else
   addr.to_ip_addr_t(&a);
 #endif
-  _impl = std::make_shared<AsyncServerImpl>(this, a, port);
+  _impl = make_shared_nothrow<AsyncServerImpl>(this, a, port);
 }
 #if ESP_IDF_VERSION_MAJOR < 5 && __has_include(<IPv6Address.h>) && LWIP_IPV6
 AsyncServer::AsyncServer(IPv6Address addr, uint16_t port) {
@@ -2128,7 +2238,7 @@ AsyncServer::AsyncServer(IPv6Address addr, uint16_t port) {
 #if LWIP_IPV4 && LWIP_IPV6
   a.type = IPADDR_TYPE_V6;
 #endif
-  _impl = std::make_shared<AsyncServerImpl>(this, a, port);
+  _impl = make_shared_nothrow<AsyncServerImpl>(this, a, port);
 }
 #endif
 #endif
@@ -2141,10 +2251,13 @@ AsyncServer::AsyncServer(uint16_t port) {
 #else
   a.addr = INADDR_ANY;
 #endif
-  _impl = std::make_shared<AsyncServerImpl>(this, a, port);
+  _impl = make_shared_nothrow<AsyncServerImpl>(this, a, port);
 }
 
 AsyncServer::~AsyncServer() {
+  if (!_impl) {
+    return;
+  }
   _impl->end();
   // Detach: a connection accepted but not yet delivered still points at the implementation,
   // and this is how it learns there is no longer a server to hand it to.
@@ -2153,22 +2266,30 @@ AsyncServer::~AsyncServer() {
 }
 
 void AsyncServer::onClient(AcConnectHandler cb, void *arg) {
-  _impl->onClient(cb, arg);
+  if (_impl) {
+    _impl->onClient(cb, arg);
+  }
 }
 void AsyncServer::begin() {
-  _impl->begin();
+  if (_impl) {
+    _impl->begin();
+  }
 }
 void AsyncServer::end() {
-  _impl->end();
+  if (_impl) {
+    _impl->end();
+  }
 }
 void AsyncServer::setNoDelay(bool nodelay) {
-  _impl->setNoDelay(nodelay);
+  if (_impl) {
+    _impl->setNoDelay(nodelay);
+  }
 }
 bool AsyncServer::getNoDelay() const {
-  return _impl->getNoDelay();
+  return _impl && _impl->getNoDelay();
 }
 uint8_t AsyncServer::status() const {
-  return _impl->status();
+  return _impl ? _impl->status() : 0;
 }
 
 void AsyncServerImpl::begin() {
@@ -2290,7 +2411,13 @@ int8_t AsyncTCP_detail::tcp_accept(void *arg, tcp_pcb *pcb, int8_t err) {
   // The facade will be constructed by the async task when it processes this event -- if the connection
   // errors out prior to accept running, the event will be discarded and the implementation destroyed
   // as there's no API to inform the server of the error.
-  e->impl = std::make_shared<AsyncClientImpl>(nullptr);
+  e->impl = make_shared_nothrow<AsyncClientImpl>(nullptr);
+  if (!e->impl) {
+    async_tcp_log_e("_accept failed: couldn't allocate client");
+    delete e;
+    tcp_abort(pcb);
+    return ERR_ABRT;
+  }
   e->impl->_adopt(pcb);
   e->server = server->shared_from_this();  // Lock server impl in scope
   e->accept.epoch = server->_epoch;        // And remember in case it's end()ed
