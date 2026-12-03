@@ -12,23 +12,10 @@
 
 #include "lwip/ip6_addr.h"
 #include "lwip/ip_addr.h"
+#include "lwip/pbuf.h"
 #include <cstring>
 #include <functional>
 #include <memory>
-
-#ifndef LIBRETINY
-#include "sdkconfig.h"
-extern "C" {
-#include "freertos/semphr.h"
-#include "lwip/pbuf.h"
-}
-#else
-extern "C" {
-#include <lwip/pbuf.h>
-#include <FreeRTOS.h>
-#include <semphr.h>
-}
-#endif
 
 class AsyncClient;
 

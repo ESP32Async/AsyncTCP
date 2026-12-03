@@ -71,6 +71,18 @@ static unsigned long micros() {
 #endif  // !LIBRETINY && !ARDUINO
 
 extern "C" {
+#ifndef LIBRETINY
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#else
+#include <FreeRTOS.h>
+#include <semphr.h>
+#include <task.h>
+#endif
+}
+
+extern "C" {
 #include "lwip/dns.h"
 #include "lwip/err.h"
 #include "lwip/inet.h"
