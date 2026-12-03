@@ -12,6 +12,7 @@
 
 #include "lwip/ip6_addr.h"
 #include "lwip/ip_addr.h"
+#include <cstring>
 #include <functional>
 #include <memory>
 
