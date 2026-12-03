@@ -4,6 +4,7 @@
 // harness stands in for with fire_poll() + a pump.  Time only moves when a test moves it, so an
 // "idle connection" here is a fire_poll() after a mockclock::advance().
 
+#include "asynctcp/Config.h"
 #include "fixtures.h"
 
 using namespace mocklwip;

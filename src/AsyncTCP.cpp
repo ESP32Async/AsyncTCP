@@ -4,6 +4,7 @@
 #include "AsyncTCP.h"
 #include "AsyncTCPLogging.h"
 #include "AsyncTCPSimpleIntrusiveList.h"
+#include "asynctcp/Config.h"
 
 #include <algorithm>
 #include <cassert>
