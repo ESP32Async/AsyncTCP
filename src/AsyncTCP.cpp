@@ -2,9 +2,9 @@
 // Copyright 2016-2026 Hristo Gochkov, Mathieu Carbou, Emil Muratov, Will Miles
 
 #include "AsyncTCP.h"
-#include "AsyncTCPLogging.h"
-#include "AsyncTCPSimpleIntrusiveList.h"
 #include "asynctcp/Config.h"
+#include "asynctcp/priv/Logging.h"
+#include "asynctcp/priv/util/SimpleIntrusiveList.h"
 
 #include <algorithm>
 #include <cassert>
@@ -12,24 +12,6 @@
 #include <memory>
 #include <new>
 #include <type_traits>
-
-/**
- * Assertion macros
- * ESP-IDF leaves assertions on by default; we prefer the opposite as performance in this layer is critical.
- */
-#ifdef CONFIG_ASYNC_TCP_ASSERTIONS
-#define ASYNCTCP_ASSERT(x) assert(x)
-#else
-#define ASYNCTCP_ASSERT(x) ((void)0)
-#endif
-
-/**
- * Utility macro
- *
- * Most API functions are delegated to the impl class.  Ensure the wrapped functions are always inlined
- * to avoid the extra function call overhead.
-*/
-#define ASYNCTCP_ALWAYS_INLINE __attribute__((always_inline)) inline
 
 /**
  * LibreTiny specific configurations
@@ -52,6 +34,8 @@
 #include <Arduino.h>
 #include <esp_idf_version.h>
 #if (ESP_IDF_VERSION_MAJOR >= 5)
+// Required for:
+// https://github.com/espressif/arduino-esp32/blob/3.0.3/libraries/Network/src/NetworkInterface.cpp#L37-L47
 #include <NetworkInterface.h>
 #endif  // ESP_IDF_VERSION_MAJOR
 #endif  // ARDUINO
@@ -96,8 +80,12 @@ extern "C" {
 #include "esp_task_wdt.h"
 #endif
 
-// Required for:
-// https://github.com/espressif/arduino-esp32/blob/3.0.3/libraries/Network/src/NetworkInterface.cpp#L37-L47
+#include "asynctcp/priv/AsyncClientImpl.h"
+#include "asynctcp/priv/AsyncServerImpl.h"
+#include "asynctcp/priv/Event.h"
+#include "asynctcp/priv/LwipLock.h"
+#include "asynctcp/priv/Macros.h"
+#include "asynctcp/priv/util/MakeSharedNothrow.h"
 
 #if CONFIG_ASYNC_TCP_USE_WDT
 #include "esp_task_wdt.h"
@@ -125,66 +113,6 @@ extern "C" {
   { statement; }
 #endif
 
-/**
- * LwIP locking
- *
- * Utilities for managing LwIP TCP core mutexing.  Includes two features
- * - tcp_core_guard: a guard class usable when LWIP_TCPIP_CORE_LOCKING exposes the mutex for direct usage
- * - with_tcp_core_lock: a metafunction that runs a function inside the LwIP TCP core lock context, using the most efficient method available on the current build.
- *
- * https://github.com/espressif/arduino-esp32/issues/10526
- */
-namespace {
-#if LWIP_TCPIP_CORE_LOCKING
-struct tcp_core_guard {
-  inline tcp_core_guard() {
-    LOCK_TCPIP_CORE();
-  }
-  inline ~tcp_core_guard() {
-    UNLOCK_TCPIP_CORE();
-  }
-  tcp_core_guard(const tcp_core_guard &) = delete;
-  tcp_core_guard(tcp_core_guard &&) = delete;
-  tcp_core_guard &operator=(const tcp_core_guard &) = delete;
-  tcp_core_guard &operator=(tcp_core_guard &&) = delete;
-} __attribute__((unused));
-#else   // LWIP_TCPIP_CORE_LOCKING
-struct tcp_core_guard {
-} __attribute__((unused));
-#endif  // LWIP_TCPIP_CORE_LOCKING
-
-/*
-  Locking metafunction for TCP core operations.
-
-  Runs a function inside the LwIP context by whichever route is cheapest on this build.
-  Where the core lock exists we take it and call straight through, which avoids marshaling
-  the arguments through a message.  Where direct locking is not available, we wrap the function
-  call with tcpip_api_call.
-*/
-template<typename T> err_t with_tcp_core_lock(T &&func) {
-#if LWIP_TCPIP_CORE_LOCKING || NO_SYS
-  tcp_core_guard guard;
-  return func();
-#else
-  // The functor is reached by pointer: a reference member would leave the struct without
-  // a default constructor, and it only has to outlive the call.
-  struct call_data {
-    struct tcpip_api_call_data call;  // must be first member
-    typename std::remove_reference<T>::type *f;
-  } data;
-  data.f = &func;
-  return tcpip_api_call(
-    // The lambda here constructs a C function which perfectly forwards the call to the functor.
-    +[](struct tcpip_api_call_data *c) -> err_t {
-      return (*reinterpret_cast<call_data *>(c)->f)();
-    },
-    &data.call
-  );
-#endif
-}
-
-}  // anonymous namespace
-
 /*
   TCP poll interval is specified in terms of the TCP coarse timer interval, which is called twice a second
   https://github.com/espressif/esp-lwip/blob/2acf959a2bb559313cd2bf9306c24612ba3d0e19/src/core/tcp.c#L1895
@@ -197,56 +125,6 @@ template<typename T> err_t with_tcp_core_lock(T &&func) {
 /*
  * TCP/IP Event Task
  * */
-
-typedef enum {
-  LWIP_TCP_SENT,
-  LWIP_TCP_RECV,
-  LWIP_TCP_FIN,
-  LWIP_TCP_ERROR,
-  LWIP_TCP_POLL,
-  LWIP_TCP_ACCEPT,
-  LWIP_TCP_CONNECTED
-} lwip_tcp_event_t;
-
-struct lwip_tcp_event_packet_t {
-  lwip_tcp_event_packet_t *next;
-  lwip_tcp_event_t event;
-  std::shared_ptr<AsyncClientImpl> impl;  // keeps it alive for the life of the event
-  // Only an accept carries one.  It keeps the server's implementation alive too, so a
-  // connection still in flight can always find out whether it still has somewhere to go.
-  std::shared_ptr<AsyncServerImpl> server;
-  union {
-    struct {
-      tcp_pcb *pcb;
-      int8_t err;
-    } connected;
-    struct {
-      int8_t err;
-    } error;
-    struct {
-      tcp_pcb *pcb;
-      uint16_t len;
-      uint32_t time;
-    } sent;
-    struct {
-      tcp_pcb *pcb;
-      pbuf *pb;
-      int8_t err;
-    } recv;
-    struct {
-      tcp_pcb *pcb;
-      int8_t err;
-    } fin;
-    struct {
-      tcp_pcb *pcb;
-    } poll;
-    struct {
-      uint32_t epoch;  // the listening session this connection was accepted on
-    } accept;
-  };
-
-  inline lwip_tcp_event_packet_t(lwip_tcp_event_t _event, std::shared_ptr<AsyncClientImpl> _impl) : next(nullptr), event(_event), impl(std::move(_impl)){};
-};
 
 // Detail class for interacting with AsyncClient internals, but without exposing the API
 class AsyncTCP_detail {
@@ -302,304 +180,10 @@ public:
   };
 };
 
-/**
- * make_shared_nothrow - nonthrowing shared_ptr construction
- *
- * std::make_shared cannot report allocation failure without exceptions.  Instead, allocate
- * the storage up front and hand it to std::allocate_shared, so the library still builds its
- * own control block and object together, and failure is reported before anything is built.
- *
- * The storage is sized from libstdc++'s control block type, so it is exact; allocate()
- * checks that this is the type the library actually requests.  The allocator stored in the
- * block is empty, so the block is the same size as make_shared's.  The copy that allocates
- * is built from a reference to the caller's request, which is how it finds the storage.
- */
-template<typename T> struct prealloc_tag;
-template<typename U, typename T> struct prealloc_alloc;
-template<typename U, typename T> using prealloc_rebind = typename std::conditional<std::is_same<U, T>::value, prealloc_tag<T>, prealloc_alloc<U, T>>::type;
-#if defined(__GLIBCXX__)
-template<typename T> using prealloc_block = std::_Sp_counted_ptr_inplace<T, prealloc_tag<T>, __gnu_cxx::__default_lock_policy>;
-#else
-#error "This C++ stdlib is not supported yet; please define prealloc_block as the in-place control block type"
-#endif
-
-// Deallocation tag - stored in control block, 0 bytes size
-template<typename T> struct prealloc_tag {
-  using value_type = T;
-  // Rebinding to any other type promotes to a prealloc_alloc.
-  // This allows us to store 0 bytes in the control block, but supply the actual storage to allocate_shared
-  template<typename U> struct rebind {
-    using other = prealloc_rebind<U, T>;
-  };
-  T *allocate(size_t);  // never called
-  void deallocate(T *p, size_t) {
-    delete[] reinterpret_cast<char *>(p);
-  }
-};
-
-// Subclass of the above that stores the buffer.  Allows us to upcast to the 0-byte type.
-template<typename T> struct prealloc_request : prealloc_tag<T> {
-  char *buf;
-};
-
-// Actual allocation implementation, constructed via prealloc_rebind around a prealloc_tag
-// Essentially promotes the prealloc_request to a full allocator for the control block; origin
-// is assumed to be a reference to an underlying prealloc_request that was previously allocated
-// by make_shared_nothrow.
-// During deallocation, we can simply delete the buffer as we are directly passed the pointer.
-template<typename U, typename T> struct prealloc_alloc {
-  using value_type = U;
-  template<typename V> struct rebind {
-    using other = prealloc_rebind<V, T>;
-  };
-  const prealloc_tag<T> *origin;  // only a prealloc_request when allocating
-  prealloc_alloc(const prealloc_tag<T> &tag) : origin(&tag) {}
-  U *allocate(size_t) {
-    static_assert(std::is_same<U, prealloc_block<T>>::value, "storage was sized for a different control block");
-    return reinterpret_cast<U *>(static_cast<const prealloc_request<T> *>(origin)->buf);
-  }
-  void deallocate(U *p, size_t) {
-    delete[] reinterpret_cast<char *>(p);
-  }
-};
-
-// make_shared_nothrow
-// Nonthrowing version of make_shared: returns an empty shared_ptr if the allocation fails.
-// Like `make_shared`, uses a single, correctly-sized allocation for control block and object in one transaction.
-template<typename T, typename... Args> std::shared_ptr<T> make_shared_nothrow(Args &&...args) {
-  static_assert(alignof(prealloc_block<T>) <= alignof(std::max_align_t), "overaligned control block");
-  prealloc_request<T> request;
-  request.buf = new (std::nothrow) char[sizeof(prealloc_block<T>)];
-  if (!request.buf) {
-    return nullptr;
-  }
-  return std::allocate_shared<T>(static_cast<const prealloc_tag<T> &>(request), std::forward<Args>(args)...);
-}
 }  // anonymous namespace
 
 static SimpleIntrusiveList<lwip_tcp_event_packet_t> _async_queue;
 static TaskHandle_t _async_service_task_handle = NULL;
-
-/*
-  A name lookup in flight.  LwIP owns it until it answers; until then the client points at
-  it, and it back at the client.  Abandoning or superseding the lookup, in LwIP context,
-  clears both, so the answer never reaches a client that may since have been destroyed.
-*/
-struct dns_lookup {
-  AsyncClientImpl *client;
-};
-
-/*
-  Client implementation, held by shared_ptr.
-
-  The AsyncClient facade is created and destroyed by the application, but LwIP and the
-  event queue both hold pointers that outlive it.  Putting the state here and sharing
-  ownership of it means neither has to care: the facade and each queued event own the
-  implementation, and it lives until the last of them lets go.
-
-  Because the callbacks live here rather than on the facade, they stay in scope while
-  being called, ensuring that any captures remain alive until the callback completes,
-  even if the AsyncClient object is destroyed.
-
-  The contexts passed to LwIP are deliberately not owners, and each is cleared before
-  destruction.
-
-  _facade is nulled when the application's object is destroyed.  Callback dispatch is
-  always gated on it, so a detached implementation runs no user code and any leftover
-  events simply drain.
-*/
-class AsyncClientImpl : public std::enable_shared_from_this<AsyncClientImpl> {
-public:
-  explicit AsyncClientImpl(AsyncClient *facade);
-  ~AsyncClientImpl();
-
-  AsyncClientImpl(const AsyncClientImpl &) = delete;
-  AsyncClientImpl &operator=(const AsyncClientImpl &) = delete;
-
-  /*
-    Members held under LwIP context
-  */
-  tcp_pcb *_pcb;
-  uint16_t _connect_port;
-  dns_lookup *_dns_token;  // the lookup in flight, if any
-  bool _dispose_owed;      // a terminal notification is owed to the application
-
-  /*
-    Not synchronized.  The handlers are installed by the application before it connects
-    and read by the async task when it dispatches; the rest is connection state that the
-    async task owns in practice, touched from the calling task only through calls the
-    application is expected not to make from two tasks at once against one client.
-  */
-  AsyncClient *_facade;  // nulled once the application's object is destroyed
-
-  AcConnectHandler _connect_cb;
-  void *_connect_cb_arg;
-  AcConnectHandler _discard_cb;
-  void *_discard_cb_arg;
-  AcAckHandler _sent_cb;
-  void *_sent_cb_arg;
-  AcErrorHandler _error_cb;
-  void *_error_cb_arg;
-  AcDataHandler _recv_cb;
-  void *_recv_cb_arg;
-  AcPacketHandler _pb_cb;
-  void *_pb_cb_arg;
-  AcTimeoutHandler _timeout_cb;
-  void *_timeout_cb_arg;
-  AcConnectHandler _poll_cb;
-  void *_poll_cb_arg;
-
-  bool _ack_pcb;
-  uint32_t _tx_last_packet;
-  uint32_t _rx_ack_len;
-  uint32_t _rx_last_packet;
-  uint32_t _rx_timeout;
-  uint32_t _ack_since;  // ack timer; 0 = idle
-  uint32_t _ack_timeout;
-  uint32_t _in_callback_ack_len;  // bytes handed to onData but not yet acked
-
-  ASYNCTCP_ALWAYS_INLINE bool connect(ip_addr_t addr, uint16_t port);
-  ASYNCTCP_ALWAYS_INLINE bool connect(const char *host, uint16_t port);
-#ifdef ARDUINO
-  ASYNCTCP_ALWAYS_INLINE bool connect(const IPAddress &ip, uint16_t port);
-#if LWIP_IPV6 && ESP_IDF_VERSION_MAJOR < 5
-  ASYNCTCP_ALWAYS_INLINE bool connect(const IPv6Address &ip, uint16_t port);
-#endif
-#endif
-  ASYNCTCP_ALWAYS_INLINE void close();
-  ASYNCTCP_ALWAYS_INLINE int8_t abort();
-  ASYNCTCP_ALWAYS_INLINE bool free();
-
-  ASYNCTCP_ALWAYS_INLINE bool canSend() const;
-  ASYNCTCP_ALWAYS_INLINE size_t space() const;
-  ASYNCTCP_ALWAYS_INLINE size_t add(const char *data, size_t size, uint8_t apiflags);
-  ASYNCTCP_ALWAYS_INLINE bool send();
-  ASYNCTCP_ALWAYS_INLINE size_t write(const char *data, size_t size, uint8_t apiflags);
-
-  ASYNCTCP_ALWAYS_INLINE uint8_t state() const;
-  ASYNCTCP_ALWAYS_INLINE bool connecting() const;
-  ASYNCTCP_ALWAYS_INLINE bool connected() const;
-  ASYNCTCP_ALWAYS_INLINE bool disconnecting() const;
-  ASYNCTCP_ALWAYS_INLINE bool disconnected() const;
-  ASYNCTCP_ALWAYS_INLINE bool freeable() const;
-
-  ASYNCTCP_ALWAYS_INLINE uint16_t getMss() const;
-  ASYNCTCP_ALWAYS_INLINE uint32_t getRxTimeout() const;
-  ASYNCTCP_ALWAYS_INLINE void setRxTimeout(uint32_t timeout);
-  ASYNCTCP_ALWAYS_INLINE uint32_t getAckTimeout() const;
-  ASYNCTCP_ALWAYS_INLINE void setAckTimeout(uint32_t timeout);
-  ASYNCTCP_ALWAYS_INLINE void setNoDelay(bool nodelay) const;
-  ASYNCTCP_ALWAYS_INLINE bool getNoDelay();
-  ASYNCTCP_ALWAYS_INLINE void setKeepAlive(uint32_t ms, uint8_t cnt);
-
-  ASYNCTCP_ALWAYS_INLINE uint32_t getRemoteAddress() const;
-  ASYNCTCP_ALWAYS_INLINE uint16_t getRemotePort() const;
-  ASYNCTCP_ALWAYS_INLINE uint32_t getLocalAddress() const;
-  ASYNCTCP_ALWAYS_INLINE uint16_t getLocalPort() const;
-  ASYNCTCP_ALWAYS_INLINE ip4_addr_t getRemoteAddress4() const;
-  ASYNCTCP_ALWAYS_INLINE ip4_addr_t getLocalAddress4() const;
-#if LWIP_IPV6
-  ASYNCTCP_ALWAYS_INLINE ip6_addr_t getRemoteAddress6() const;
-  ASYNCTCP_ALWAYS_INLINE ip6_addr_t getLocalAddress6() const;
-#ifdef ARDUINO
-#if ESP_IDF_VERSION_MAJOR < 5
-  ASYNCTCP_ALWAYS_INLINE IPv6Address remoteIP6() const;
-  ASYNCTCP_ALWAYS_INLINE IPv6Address localIP6() const;
-#else
-  ASYNCTCP_ALWAYS_INLINE IPAddress remoteIP6() const;
-  ASYNCTCP_ALWAYS_INLINE IPAddress localIP6() const;
-#endif
-#endif
-#endif
-#ifdef ARDUINO
-  ASYNCTCP_ALWAYS_INLINE IPAddress remoteIP() const;
-  ASYNCTCP_ALWAYS_INLINE IPAddress localIP() const;
-#endif
-
-  ASYNCTCP_ALWAYS_INLINE void ackPacket(struct pbuf *pb);
-  ASYNCTCP_ALWAYS_INLINE size_t ack(size_t len);
-  ASYNCTCP_ALWAYS_INLINE void ackLater();
-  ASYNCTCP_ALWAYS_INLINE const char *stateToString() const;
-
-  void _adopt(tcp_pcb *pcb);
-  int8_t _connected(tcp_pcb *pcb, int8_t err);
-  void _error(int8_t err);
-  void _report_error(int8_t err);
-  int8_t _poll(tcp_pcb *pcb);
-  int8_t _sent(tcp_pcb *pcb, uint16_t len, uint32_t time);
-  int8_t _fin(tcp_pcb *pcb, int8_t err);
-  int8_t _recv(tcp_pcb *pcb, pbuf *pb, int8_t err);
-
-  // Add and send internal implementations; must be called in LwIP context
-  // These are called out to share code with write(), but allow the whole
-  // sequence to go in a single LwIP lock transaction.
-  size_t _add_locked(const char *data, size_t size, uint8_t apiflags);
-  err_t _send_locked();
-};
-
-/*
-  Server implementation class
-
-  This has the same basic pattern as AsyncClient: an underlying shared_ptr allows the
-  event dispatcher to hold the implementation in scope if it is destroyed by the application
-  while a connection is being constructed.
-
-  _facade is the orphan indicator.  ~AsyncServer() clears it, and a queued connection that
-  finds it null is dropped as though it never arrived.  A connection accepted before end()
-  is dropped too, on the epoch rather than on _pcb - see below.  Both are checked when the
-  connection is dequeued; one already dequeued is delivered, as a client's event is after
-  close().
-
-  One consequence of outliving the facade: the last reference can be dropped by a purge on
-  the LwIP thread, so this object's destructor - and with it the application's onClient
-  std::function - can run there.  That is the same exposure AsyncClientImpl's callbacks
-  have, and the same caution applies: nothing captured by a handler may re-enter the
-  library from its own destructor.
-*/
-class AsyncServerImpl : public std::enable_shared_from_this<AsyncServerImpl> {
-public:
-  AsyncServerImpl(AsyncServer *facade, ip_addr_t addr, uint16_t port)
-    : _pcb(nullptr), _epoch(0), _facade(facade), _addr(addr), _port(port), _noDelay(false), _connect_cb(nullptr), _connect_cb_arg(nullptr) {}
-  ~AsyncServerImpl() {
-    // end() here would be wrong for the same reason ~AsyncClientImpl does not close: the
-    // last reference can be dropped by a purge on the LwIP thread, and end() is a
-    // transaction, which from there would wait for itself.  Every path that releases the
-    // implementation has already stopped it listening.
-    ASYNCTCP_ASSERT(!_pcb);
-  }
-
-  AsyncServerImpl(const AsyncServerImpl &) = delete;
-  AsyncServerImpl &operator=(const AsyncServerImpl &) = delete;
-
-  // Written only inside the LwIP context; null once we have stopped listening.
-  tcp_pcb *_pcb;
-
-  /*
-    Which listening session we are on.  Bumped in LwIP context in end() to ensure any pending
-    connections do not get mishandled if a client should call end() then begin() before LwIP
-    can dispatch them.  Written under both the LwIP lock and the queue mutex, so tcp_accept()
-    and the dequeue can each read it under the one they hold.
-  */
-  uint32_t _epoch;
-
-  // Cleared by ~AsyncServer() under the queue mutex, and read under it at dequeue.
-  AsyncServer *_facade;
-
-  // Not synchronized: set up before begin() and read afterwards.
-  ip_addr_t _addr;
-  uint16_t _port;
-  bool _noDelay;
-  AcConnectHandler _connect_cb;
-  void *_connect_cb_arg;
-
-  ASYNCTCP_ALWAYS_INLINE void onClient(AcConnectHandler cb, void *arg);
-  ASYNCTCP_ALWAYS_INLINE void begin();
-  ASYNCTCP_ALWAYS_INLINE void end();
-  ASYNCTCP_ALWAYS_INLINE void setNoDelay(bool nodelay);
-  ASYNCTCP_ALWAYS_INLINE bool getNoDelay() const;
-  ASYNCTCP_ALWAYS_INLINE uint8_t status() const;
-  int8_t _accepted(AsyncClient *client);
-};
 
 static uint32_t _xor_shift_state = 31;  // any nonzero seed will do
 static uint32_t _xor_shift_next() {
