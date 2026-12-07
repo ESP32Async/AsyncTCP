@@ -75,11 +75,11 @@ public:
   static void __attribute__((visibility("internal"))) handle_async_event(lwip_tcp_event_packet_t *event);
 
   // LwIP TCP event callbacks that (will) require privileged access
-  static int8_t __attribute__((visibility("internal"))) tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb, int8_t err);
-  static int8_t __attribute__((visibility("internal"))) tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len);
-  static void __attribute__((visibility("internal"))) tcp_error(void *arg, int8_t err);
-  static int8_t __attribute__((visibility("internal"))) tcp_poll(void *arg, struct tcp_pcb *pcb);
-  static int8_t __attribute__((visibility("internal"))) tcp_accept(void *arg, tcp_pcb *pcb, int8_t err);
+  static err_t __attribute__((visibility("internal"))) tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb, err_t err);
+  static err_t __attribute__((visibility("internal"))) tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len);
+  static void __attribute__((visibility("internal"))) tcp_error(void *arg, err_t err);
+  static err_t __attribute__((visibility("internal"))) tcp_poll(void *arg, struct tcp_pcb *pcb);
+  static err_t __attribute__((visibility("internal"))) tcp_accept(void *arg, tcp_pcb *pcb, err_t err);
   static void __attribute__((visibility("internal"))) tcp_dns_found(const char *name, const ip_addr_t *ipaddr, void *arg);
 };
 
@@ -307,7 +307,7 @@ static void _abandon_resolve(AsyncClientImpl *client) {
 }
 
 // Callback when a connection is established.  pcb is already bound to the client.
-static int8_t _tcp_connected(void *arg, tcp_pcb *pcb, int8_t err) {
+static err_t _tcp_connected(void *arg, tcp_pcb *pcb, err_t err) {
   // ets_printf("+C: 0x%08x\n", pcb);
   AsyncClientImpl *client = reinterpret_cast<AsyncClientImpl *>(arg);
   lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_CONNECTED, client->shared_from_this()};
@@ -323,7 +323,7 @@ static int8_t _tcp_connected(void *arg, tcp_pcb *pcb, int8_t err) {
   return ERR_OK;
 }
 
-int8_t AsyncTCP_detail::tcp_poll(void *arg, struct tcp_pcb *pcb) {
+err_t AsyncTCP_detail::tcp_poll(void *arg, struct tcp_pcb *pcb) {
   if (pcb->state < ESTABLISHED) {
     // Still connecting; LwIP handles the SYN timeout itself
     return ERR_OK;
@@ -353,7 +353,7 @@ int8_t AsyncTCP_detail::tcp_poll(void *arg, struct tcp_pcb *pcb) {
   return ERR_OK;
 }
 
-int8_t AsyncTCP_detail::tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb, int8_t err) {
+err_t AsyncTCP_detail::tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb, err_t err) {
   AsyncClientImpl *client = reinterpret_cast<AsyncClientImpl *>(arg);
   lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_RECV, client->shared_from_this()};
   if (!e) {
@@ -378,7 +378,7 @@ int8_t AsyncTCP_detail::tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb
   return ERR_OK;
 }
 
-int8_t AsyncTCP_detail::tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len) {
+err_t AsyncTCP_detail::tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len) {
   // ets_printf("+S: 0x%08x\n", pcb);
   AsyncClientImpl *client = reinterpret_cast<AsyncClientImpl *>(arg);
   lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_SENT, client->shared_from_this()};
@@ -402,7 +402,7 @@ int8_t AsyncTCP_detail::tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len) {
   return ERR_OK;
 }
 
-void AsyncTCP_detail::tcp_error(void *arg, int8_t err) {
+void AsyncTCP_detail::tcp_error(void *arg, err_t err) {
   // ets_printf("+E: 0x%08x\n", arg);
   AsyncClientImpl *client = reinterpret_cast<AsyncClientImpl *>(arg);
   if ((client == nullptr) || (client->_pcb == nullptr)) {
@@ -471,7 +471,7 @@ void AsyncTCP_detail::tcp_dns_found(const char *name, const ip_addr_t *ipaddr, v
  * TCP/IP API Calls
  * */
 
-static esp_err_t _tcp_recved(AsyncClientImpl *client, size_t len) {
+static err_t _tcp_recved(AsyncClientImpl *client, size_t len) {
   if (!client->_pcb) {
     return ERR_CONN;
   }
@@ -498,7 +498,7 @@ static err_t _tcp_connect_in_context(AsyncClientImpl *client, const ip_addr_t *a
   // Take ownership of the pcb
   client->_adopt(pcb);
 
-  err_t err = tcp_connect(pcb, addr, port, (tcp_connected_fn)&_tcp_connected);
+  err_t err = tcp_connect(pcb, addr, port, &_tcp_connected);
   if (err != ERR_OK) {
     // Failure - clean up
     _reset_tcp_callbacks(pcb, nullptr);
@@ -1811,7 +1811,7 @@ void AsyncServerImpl::end() {
 }
 
 // runs on LwIP thread
-int8_t AsyncTCP_detail::tcp_accept(void *arg, tcp_pcb *pcb, int8_t err) {
+err_t AsyncTCP_detail::tcp_accept(void *arg, tcp_pcb *pcb, err_t err) {
   // Note LwIP return value semantics:
   //  - ERR_OK: delivery successful
   //  - ERR_ABRT: the connection was aborted, discard your reference
