@@ -94,25 +94,6 @@ extern "C" {
 #define ASYNC_TCP_MAX_TASK_SLEEP portMAX_DELAY
 #endif
 
-/**
- * async_tcp_log_elapsed
- * Log the time elapsed in a given statement (typically the user callbacks).  Useful for performance monitoring and debugging.
- * The complex gate is because micros() is opaque to the compiler and cannot be optimized away when unused, so we
- * only enable this feature if verbose logging is enabled.
- */
-#if defined(CONFIG_ASYNC_TCP_DEBUG) || defined(CONFIG_ASYNC_TCP_LOG_CUSTOM) || (defined(CORE_DEBUG_LEVEL) && (CORE_DEBUG_LEVEL >= 5)) \
-  || (defined(LOG_LOCAL_LEVEL) && (LOG_LOCAL_LEVEL >= 5))
-#define async_tcp_log_elapsed(tag, statement)                                                 \
-  {                                                                                           \
-    const uint32_t s_time = micros();                                                         \
-    statement;                                                                                \
-    async_tcp_log_v("%s took %" PRIu32 " us", tag, static_cast<uint32_t>(micros()) - s_time); \
-  }
-#else
-#define async_tcp_log_elapsed(tag, statement) \
-  { statement; }
-#endif
-
 /*
   TCP poll interval is specified in terms of the TCP coarse timer interval, which is called twice a second
   https://github.com/espressif/esp-lwip/blob/2acf959a2bb559313cd2bf9306c24612ba3d0e19/src/core/tcp.c#L1895
