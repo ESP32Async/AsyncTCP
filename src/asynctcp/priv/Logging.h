@@ -92,6 +92,16 @@
 #endif
 
 /**
+ * Nothing: silent unless CONFIG_ASYNC_TCP_DEBUG prints to Serial
+ */
+#elif defined(ARDUINO_ARCH_RP2040)
+#define async_tcp_log_e(format, ...)
+#define async_tcp_log_w(format, ...)
+#define async_tcp_log_i(format, ...)
+#define async_tcp_log_d(format, ...)
+#define async_tcp_log_v(format, ...)
+
+/**
  * ESP-IDF's ESP_LOGE() .. ESP_LOGV()
  */
 #elif defined(ESP_PLATFORM)

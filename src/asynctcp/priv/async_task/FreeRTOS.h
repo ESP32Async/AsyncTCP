@@ -78,7 +78,11 @@ inline bool customTaskCreateUniversal(
   TaskFunction_t pxTaskCode, const char *const pcName, const uint32_t usStackDepth, void *const pvParameters, UBaseType_t uxPriority,
   TaskHandle_t *const pxCreatedTask, const BaseType_t xCoreID
 ) {
-#if ASYNC_TCP_PIN_TASKS_WITH == ASYNC_TCP_PIN_TASKS_WITH_PINNED_TO_CORE
+#if ASYNC_TCP_PIN_TASKS_WITH == ASYNC_TCP_PIN_TASKS_WITH_AFFINITY_SET
+  if (xCoreID >= 0 && xCoreID < configNUMBER_OF_CORES) {
+    return xTaskCreateAffinitySet(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, 1 << xCoreID, pxCreatedTask);
+  }
+#elif ASYNC_TCP_PIN_TASKS_WITH == ASYNC_TCP_PIN_TASKS_WITH_PINNED_TO_CORE
   if (xCoreID >= 0 && xCoreID < 2) {
     return xTaskCreatePinnedToCore(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxCreatedTask, xCoreID);
   }

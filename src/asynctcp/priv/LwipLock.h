@@ -10,6 +10,8 @@ extern "C" {
 #include "lwip/priv/tcpip_priv.h"
 }
 
+#include "asynctcp/priv/Platform.h"
+
 /**
  * LwIP locking
  *
@@ -46,7 +48,18 @@ struct tcp_core_guard {
   call with tcpip_api_call.
 */
 template<typename T> err_t with_tcp_core_lock(T &&func) {
-#if LWIP_TCPIP_CORE_LOCKING || NO_SYS
+#if ASYNC_TCP_HAS_LWIP_WRAP && ASYNC_TCP_HAS_FREERTOS
+  // The core runs LwIP on a task of its own; lwip_callback() runs func there and waits.
+  err_t result;
+  lwip_callback([&] {
+    result = func();
+  });
+  return result;
+#elif ASYNC_TCP_HAS_LWIP_WRAP
+  // LwIP runs in an interrupt; the core's lock keeps it out.
+  LWIPMutex guard;
+  return func();
+#elif LWIP_TCPIP_CORE_LOCKING || NO_SYS
   tcp_core_guard guard;
   return func();
 #else

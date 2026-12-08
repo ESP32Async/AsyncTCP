@@ -36,6 +36,9 @@ inline unsigned long micros() {
 #endif
 #elif defined(LIBRETINY) || defined(ESP8266)
 #include <Arduino.h>
+#elif defined(ARDUINO_ARCH_RP2040)
+#include <Arduino.h>
+#include <lwip_wrap.h>
 #else
 #error "AsyncTCP: this platform is not supported yet"
 #endif
@@ -45,8 +48,15 @@ inline unsigned long micros() {
 /**
  * Features
  *
+ * ASYNC_TCP_HAS_LWIP_WRAP:    the core wraps every LwIP call (arduino-pico's lwip_wrap.h).
  * ASYNC_TCP_HAS_IPV6ADDRESS:  IPv6 addresses travel as IPv6Address, IPAddress being IPv4 only.
  */
+#if defined(ARDUINO_ARCH_RP2040)
+#define ASYNC_TCP_HAS_LWIP_WRAP 1
+#else
+#define ASYNC_TCP_HAS_LWIP_WRAP 0
+#endif
+
 // The public headers spell this out, as they cannot include this header.
 #if __has_include(<IPv6Address.h>) && LWIP_IPV6
 #define ASYNC_TCP_HAS_IPV6ADDRESS 1
@@ -68,6 +78,7 @@ inline unsigned long micros() {
  */
 #define ASYNC_TCP_PIN_TASKS_WITH_NOTHING        0
 #define ASYNC_TCP_PIN_TASKS_WITH_PINNED_TO_CORE 1  // xTaskCreatePinnedToCore()
+#define ASYNC_TCP_PIN_TASKS_WITH_AFFINITY_SET   2  // xTaskCreateAffinitySet()
 #if defined(ESP_PLATFORM)
 #define ASYNC_TCP_HAS_FREERTOS 1
 extern "C" {
@@ -96,6 +107,23 @@ extern "C" {
 #define ASYNC_TCP_PIN_TASKS_WITH      ASYNC_TCP_PIN_TASKS_WITH_NOTHING
 #define ASYNC_TCP_CORE_ID()           xPortGetCoreID()
 #define ASYNC_TCP_DEFAULT_PRIORITY    10
+#elif defined(ARDUINO_ARCH_RP2040) && defined(__FREERTOS)
+#define ASYNC_TCP_HAS_FREERTOS 1
+extern "C" {
+#include <FreeRTOS.h>
+#include <semphr.h>
+#include <task.h>
+}
+#define ASYNC_TCP_FREERTOS_STACK_UNIT sizeof(StackType_t)
+#define ASYNC_TCP_HAS_TASK_WDT        0
+#if configUSE_CORE_AFFINITY && configNUMBER_OF_CORES > 1
+#define ASYNC_TCP_PIN_TASKS_WITH ASYNC_TCP_PIN_TASKS_WITH_AFFINITY_SET
+#else
+#define ASYNC_TCP_PIN_TASKS_WITH ASYNC_TCP_PIN_TASKS_WITH_NOTHING
+#endif
+#define ASYNC_TCP_CORE_ID()        portGET_CORE_ID()
+// Just above the core's loop() tasks, and below its LwIP task
+#define ASYNC_TCP_DEFAULT_PRIORITY (configMAX_PRIORITIES / 2 + 1)
 #else
 #define ASYNC_TCP_HAS_FREERTOS 0
 #endif
@@ -126,7 +154,7 @@ inline IPAddress to_IPAddress(const ip_addr_t &addr) {
   ip.from_ip_addr_t(&addr);
   return ip;
 }
-#elif defined(ESP8266)
+#elif defined(ESP8266) || defined(ARDUINO_ARCH_RP2040)
 // A wrapper around ip_addr_t
 inline ip_addr_t to_ip_addr(const IPAddress &ip) {
   return ip;
@@ -154,6 +182,8 @@ inline ip_addr_t to_ip_addr(const IPv6Address &ip) {
 #define ASYNC_TCP_QUEUE_GUARD "asynctcp/priv/queue_guard/FreeRTOS.h"
 #elif defined(ESP8266)  // cooperative: nothing to exclude
 #define ASYNC_TCP_QUEUE_GUARD "asynctcp/priv/queue_guard/Null.h"
+#elif defined(ARDUINO_ARCH_RP2040)  // LwIP runs in an interrupt, under the core's lock
+#define ASYNC_TCP_QUEUE_GUARD "asynctcp/priv/queue_guard/ArduinoPico.h"
 #else
 #error "AsyncTCP: no queue guard for this platform yet"
 #endif
