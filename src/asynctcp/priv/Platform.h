@@ -151,8 +151,10 @@ inline ip_addr_t to_ip_addr(const IPv6Address &ip) {
 /**
  * Async task: what runs the callbacks
  */
-#if ASYNC_TCP_HAS_FREERTOS
+#if CONFIG_ASYNC_TCP_MANUAL_SERVICE
+#define ASYNC_TCP_ASYNC_TASK "asynctcp/priv/async_task/Manual.h"
+#elif ASYNC_TCP_HAS_FREERTOS
 #define ASYNC_TCP_ASYNC_TASK "asynctcp/priv/async_task/FreeRTOS.h"
 #else
-#error "AsyncTCP: no async task for this platform yet"
+#error "AsyncTCP: no async task for this platform; build with CONFIG_ASYNC_TCP_MANUAL_SERVICE=1 and call AsyncTCP_service()"
 #endif

@@ -33,6 +33,16 @@
 #define CONFIG_ASYNC_TCP_QUEUE_SIZE 64
 #endif
 
+// 1: no async task; the application runs the callbacks by calling AsyncTCP_service().
+#ifndef CONFIG_ASYNC_TCP_MANUAL_SERVICE
+#define CONFIG_ASYNC_TCP_MANUAL_SERVICE 0
+#endif
+
+// Most events one call of AsyncTCP_service() handles before returning; the rest wait for the next.
+#ifndef CONFIG_ASYNC_TCP_SERVICE_BATCH
+#define CONFIG_ASYNC_TCP_SERVICE_BATCH 8
+#endif
+
 #ifndef CONFIG_ASYNC_TCP_MAX_ACK_TIME
 #define CONFIG_ASYNC_TCP_MAX_ACK_TIME 5000
 #endif

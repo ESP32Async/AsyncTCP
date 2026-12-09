@@ -202,6 +202,17 @@ ASYNCTCP_ALWAYS_INLINE bool async_service_event() {
   return true;
 }
 
+#if CONFIG_ASYNC_TCP_MANUAL_SERVICE
+void AsyncTCP_service() {
+  // Peeks without the lock, so an idle call costs next to nothing.  Nothing is queued until
+  // async_task_start() has created the lock, and an event missed here waits for the next call.
+  if (!_async_queue.begin()) {
+    return;
+  }
+  for (unsigned n = CONFIG_ASYNC_TCP_SERVICE_BATCH; n && async_service_event(); --n) {}
+}
+#endif
+
 static size_t _remove_events_for_client(AsyncClientImpl *client, lwip_tcp_event_packet_t *terminal_event = nullptr) {
   lwip_tcp_event_packet_t *removed_event_chain;
   {

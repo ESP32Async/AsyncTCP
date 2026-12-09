@@ -10,4 +10,8 @@
 #include "asynctcp/AsyncClient.h"
 #include "asynctcp/AsyncServer.h"
 
+// Built with CONFIG_ASYNC_TCP_MANUAL_SERVICE=1 only: runs the callbacks of up to
+// CONFIG_ASYNC_TCP_SERVICE_BATCH queued events on the calling thread.  Call it often, e.g. from loop().
+void AsyncTCP_service();
+
 #endif /* ASYNCTCP_H_ */
