@@ -46,6 +46,23 @@ inline unsigned long micros() {
 #include "lwip/ip_addr.h"
 
 /**
+ * ASYNC_TCP_DEFAULT_MAX_SERVER_CONNECTIONS: CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS's default.
+ * LwIP on the ESP8266 core takes every pcb from the heap and caps none, so a burst of
+ * connections can take the whole heap.  Its low-flash builds have no listen backlog to cap with.
+ */
+#if defined(ESP8266) && TCP_LISTEN_BACKLOG
+#define ASYNC_TCP_DEFAULT_MAX_SERVER_CONNECTIONS 8
+#else
+#define ASYNC_TCP_DEFAULT_MAX_SERVER_CONNECTIONS 0
+#endif
+#if CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS && !TCP_LISTEN_BACKLOG
+#error "AsyncTCP: CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS needs LwIP's TCP_LISTEN_BACKLOG"
+#endif
+#if CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS < 0 || CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS > 255
+#error "AsyncTCP: CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS must be 0 to 255"
+#endif
+
+/**
  * Features
  *
  * ASYNC_TCP_HAS_LWIP_WRAP:    the core wraps every LwIP call (arduino-pico's lwip_wrap.h).

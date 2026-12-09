@@ -44,6 +44,13 @@
 #define CONFIG_ASYNC_TCP_SERVICE_BATCH 8
 #endif
 
+// Most connections each server holds open at once; 0 for no cap.  At the cap, LwIP ignores new
+// connection requests and their peers retry.  Needs LwIP's TCP_LISTEN_BACKLOG.  The default
+// depends on the platform: see asynctcp/priv/Platform.h
+#ifndef CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS
+#define CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS ASYNC_TCP_DEFAULT_MAX_SERVER_CONNECTIONS
+#endif
+
 #ifndef CONFIG_ASYNC_TCP_MAX_ACK_TIME
 #define CONFIG_ASYNC_TCP_MAX_ACK_TIME 5000
 #endif

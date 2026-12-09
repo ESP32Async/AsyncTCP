@@ -61,9 +61,6 @@ inline bool queue_guard_init();
 */
 #define CONFIG_ASYNC_TCP_POLL_TIMER 1
 
-// Depth of the pending-connection queue handed to tcp_listen_with_backlog()
-#define ASYNCTCP_LISTEN_BACKLOG 5
-
 /*
  * TCP/IP Event Task
  * */
@@ -304,6 +301,11 @@ static void _reset_tcp_callbacks(tcp_pcb *pcb, AsyncClientImpl *client) {
   tcp_recv(pcb, NULL);
   tcp_err(pcb, NULL);
   tcp_poll(pcb, NULL, 0);
+#if CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS
+  // Every path that lets go of a pcb passes here; give back its server's slot, if it has one.
+  // LwIP gives it back itself on an abort, but not on a close until the connection is gone.
+  tcp_backlog_accepted(pcb);
+#endif
   if (client) {
     _remove_events_for_client(client);
   }
@@ -1705,7 +1707,10 @@ void AsyncServerImpl::begin() {
       return err;
     }
 
-    tcp_pcb *listen_pcb = tcp_listen_with_backlog(pcb, ASYNCTCP_LISTEN_BACKLOG);
+    // With a cap, accepted connections keep their place in the backlog until we close them, so
+    // it bounds open connections.  Without one, it bounds only handshakes in progress.
+    const uint8_t backlog = CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS ? CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS : 5;
+    tcp_pcb *listen_pcb = tcp_listen_with_backlog(pcb, backlog);
     if (!listen_pcb) {
       // LwIP frees the original only on success; ours is still bound, and holds the
       // port reserved until we release it.
@@ -1783,6 +1788,9 @@ err_t AsyncTCP_detail::tcp_accept(void *arg, tcp_pcb *pcb, err_t err) {
   } else {
     tcp_nagle_enable(pcb);
   }
+#if CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS
+  tcp_backlog_delayed(pcb);  // hold its slot until we close it
+#endif
 
   // Allocate and initialize the AsyncClient implementation for this accepted connection.
   // The facade will be constructed by the async task when it processes this event -- if the connection
