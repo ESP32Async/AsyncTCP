@@ -19,7 +19,7 @@ extern "C" {
  *
  * https://github.com/espressif/arduino-esp32/issues/10526
  */
-#if LWIP_TCPIP_CORE_LOCKING
+#if LWIP_TCPIP_CORE_LOCKING && !NO_SYS  // without a tcpip thread there is no core lock
 struct tcp_core_guard {
   inline tcp_core_guard() {
     LOCK_TCPIP_CORE();
@@ -32,10 +32,10 @@ struct tcp_core_guard {
   tcp_core_guard &operator=(const tcp_core_guard &) = delete;
   tcp_core_guard &operator=(tcp_core_guard &&) = delete;
 } __attribute__((unused));
-#else   // LWIP_TCPIP_CORE_LOCKING
+#else   // LWIP_TCPIP_CORE_LOCKING && !NO_SYS
 struct tcp_core_guard {
 } __attribute__((unused));
-#endif  // LWIP_TCPIP_CORE_LOCKING
+#endif  // LWIP_TCPIP_CORE_LOCKING && !NO_SYS
 
 /*
   Locking metafunction for TCP core operations.
