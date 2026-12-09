@@ -36,10 +36,23 @@ inline unsigned long micros() {
 #endif
 #elif defined(LIBRETINY)
 #include <Arduino.h>
-// Not built on IDF: take the IDF 4 code paths
-#define ESP_IDF_VERSION_MAJOR (0)
 #else
 #error "AsyncTCP: this platform is not supported yet"
+#endif
+
+#include "lwip/ip_addr.h"
+
+/**
+ * Features
+ *
+ * ASYNC_TCP_HAS_IPV6ADDRESS:  IPv6 addresses travel as IPv6Address, IPAddress being IPv4 only.
+ */
+// The public headers spell this out, as they cannot include this header.
+#if __has_include(<IPv6Address.h>) && LWIP_IPV6
+#define ASYNC_TCP_HAS_IPV6ADDRESS 1
+#include <IPv6Address.h>
+#else
+#define ASYNC_TCP_HAS_IPV6ADDRESS 0
 #endif
 
 /**
@@ -83,6 +96,45 @@ extern "C" {
 #else
 #define ASYNC_TCP_HAS_FREERTOS 0
 #endif
+
+/**
+ * IPAddress, where the framework has it: to_ip_addr() and to_IPAddress() convert it.
+ */
+#if defined(ARDUINO)
+#if (defined(ESP_PLATFORM) && ESP_IDF_VERSION_MAJOR < 5) || defined(LIBRETINY)
+// IPv4 only, as a uint32_t
+inline ip_addr_t to_ip_addr(const IPAddress &ip) {
+  ip_addr_t addr;
+  ip_addr_set_ip4_u32_val(addr, ip);
+  return addr;
+}
+inline IPAddress to_IPAddress(const ip_addr_t &addr) {
+  return IPAddress(IP_IS_V4_VAL(addr) ? ip4_addr_get_u32(ip_2_ip4(&addr)) : 0);
+}
+#elif defined(ESP_PLATFORM)
+// arduino-esp32 3 onwards: both families, converted by methods
+inline ip_addr_t to_ip_addr(const IPAddress &ip) {
+  ip_addr_t addr;
+  ip.to_ip_addr_t(&addr);
+  return addr;
+}
+inline IPAddress to_IPAddress(const ip_addr_t &addr) {
+  IPAddress ip;
+  ip.from_ip_addr_t(&addr);
+  return ip;
+}
+#else
+#error "AsyncTCP: no IPAddress conversion for this platform yet"
+#endif
+
+#if ASYNC_TCP_HAS_IPV6ADDRESS
+inline ip_addr_t to_ip_addr(const IPv6Address &ip) {
+  auto words = static_cast<const uint32_t *>(ip);
+  ip_addr_t addr = IPADDR6_INIT(words[0], words[1], words[2], words[3]);
+  return addr;
+}
+#endif
+#endif  // ARDUINO
 
 /**
  * Queue guard: what keeps the LwIP callbacks and the async task apart

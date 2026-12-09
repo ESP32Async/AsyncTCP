@@ -62,7 +62,7 @@ public:
   bool connect(ip_addr_t addr, uint16_t port);
 #ifdef ARDUINO
   bool connect(const IPAddress &ip, uint16_t port);
-#if __has_include(<IPv6Address.h>)
+#if __has_include(<IPv6Address.h>) && LWIP_IPV6  // ASYNC_TCP_HAS_IPV6ADDRESS
   bool connect(const IPv6Address &ip, uint16_t port);
 #endif
 #endif
@@ -191,7 +191,7 @@ public:
   ip6_addr_t getRemoteAddress6() const;
   ip6_addr_t getLocalAddress6() const;
 #ifdef ARDUINO
-#if __has_include(<IPv6Address.h>)
+#if __has_include(<IPv6Address.h>)  // ASYNC_TCP_HAS_IPV6ADDRESS, within LWIP_IPV6
   IPv6Address remoteIP6() const;
   IPv6Address localIP6() const;
 #else

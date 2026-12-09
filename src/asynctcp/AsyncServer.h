@@ -12,7 +12,7 @@ public:
   AsyncServer(ip_addr_t addr, uint16_t port);
 #ifdef ARDUINO
   AsyncServer(IPAddress addr, uint16_t port);
-#if __has_include(<IPv6Address.h>)
+#if __has_include(<IPv6Address.h>) && LWIP_IPV6  // ASYNC_TCP_HAS_IPV6ADDRESS
   AsyncServer(IPv6Address addr, uint16_t port);
 #endif
 #endif

@@ -4,8 +4,8 @@
 #pragma once
 
 #include "asynctcp/AsyncClient.h"
-#include "asynctcp/priv/Macros.h"
 #include "asynctcp/priv/Platform.h"
+#include "asynctcp/priv/Macros.h"
 
 #include <memory>
 
@@ -95,7 +95,7 @@ public:
   ASYNCTCP_ALWAYS_INLINE bool connect(const char *host, uint16_t port);
 #ifdef ARDUINO
   ASYNCTCP_ALWAYS_INLINE bool connect(const IPAddress &ip, uint16_t port);
-#if LWIP_IPV6 && ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
   ASYNCTCP_ALWAYS_INLINE bool connect(const IPv6Address &ip, uint16_t port);
 #endif
 #endif
@@ -135,7 +135,7 @@ public:
   ASYNCTCP_ALWAYS_INLINE ip6_addr_t getRemoteAddress6() const;
   ASYNCTCP_ALWAYS_INLINE ip6_addr_t getLocalAddress6() const;
 #ifdef ARDUINO
-#if ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
   ASYNCTCP_ALWAYS_INLINE IPv6Address remoteIP6() const;
   ASYNCTCP_ALWAYS_INLINE IPv6Address localIP6() const;
 #else

@@ -627,29 +627,13 @@ bool AsyncClientImpl::connect(ip_addr_t addr, uint16_t port) {
 }
 #ifdef ARDUINO
 bool AsyncClientImpl::connect(const IPAddress &ip, uint16_t port) {
-  ip_addr_t addr;
-#if ESP_IDF_VERSION_MAJOR < 5
-#if LWIP_IPV4 && LWIP_IPV6
-  // if both IPv4 and IPv6 are enabled, ip_addr_t has a union field and the address type
-  addr.u_addr.ip4.addr = ip;
-  addr.type = IPADDR_TYPE_V4;
-#else
-  addr.addr = ip;
-#endif
-#else
-  ip.to_ip_addr_t(&addr);
-#endif
-
-  return connect(addr, port);
+  return connect(to_ip_addr(ip), port);
 }
 #endif
 
-#if LWIP_IPV6 && ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 bool AsyncClientImpl::connect(const IPv6Address &ip, uint16_t port) {
-  auto ipaddr = static_cast<const uint32_t *>(ip);
-  ip_addr_t addr = IPADDR6_INIT(ipaddr[0], ipaddr[1], ipaddr[2], ipaddr[3]);
-
-  return connect(addr, port);
+  return connect(to_ip_addr(ip), port);
 }
 #endif
 
@@ -733,18 +717,7 @@ bool AsyncClientImpl::connect(const char *host, uint16_t port) {
       return false;
     }
     // We can delegate to the direct connection function here.
-#if ESP_IDF_VERSION_MAJOR < 5
-#if LWIP_IPV6
-    if (addr.type == IPADDR_TYPE_V6) {
-      return connect(IPv6Address(addr.u_addr.ip6.addr), port);
-    }
-    return connect(IPAddress(addr.u_addr.ip4.addr), port);
-#else
-    return connect(IPAddress(addr.addr), port);
-#endif
-#else
     return connect(addr, port);
-#endif
   }
   async_tcp_log_d("error: %d", err);
   return false;
@@ -1184,7 +1157,7 @@ ip6_addr_t AsyncClientImpl::getLocalAddress6() const {
   }
 }
 #ifdef ARDUINO
-#if ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 IPv6Address AsyncClientImpl::remoteIP6() const {
   return IPv6Address(getRemoteAddress6().addr);
 }
@@ -1194,21 +1167,11 @@ IPv6Address AsyncClientImpl::localIP6() const {
 }
 #else
 IPAddress AsyncClientImpl::remoteIP6() const {
-  if (!_pcb) {
-    return IPAddress(IPType::IPv6);
-  }
-  IPAddress ip;
-  ip.from_ip_addr_t(&(_pcb->remote_ip));
-  return ip;
+  return to_IPAddress(_pcb ? _pcb->remote_ip : *IP6_ADDR_ANY);
 }
 
 IPAddress AsyncClientImpl::localIP6() const {
-  if (!_pcb) {
-    return IPAddress(IPType::IPv6);
-  }
-  IPAddress ip;
-  ip.from_ip_addr_t(&(_pcb->local_ip));
-  return ip;
+  return to_IPAddress(_pcb ? _pcb->local_ip : *IP6_ADDR_ANY);
 }
 #endif
 #endif
@@ -1268,29 +1231,11 @@ ip4_addr_t AsyncClientImpl::getLocalAddress4() const {
 
 #ifdef ARDUINO
 IPAddress AsyncClientImpl::remoteIP() const {
-#if ESP_IDF_VERSION_MAJOR < 5
-  return IPAddress(getRemoteAddress());
-#else
-  if (!_pcb) {
-    return IPAddress();
-  }
-  IPAddress ip;
-  ip.from_ip_addr_t(&(_pcb->remote_ip));
-  return ip;
-#endif
+  return _pcb ? to_IPAddress(_pcb->remote_ip) : IPAddress();
 }
 
 IPAddress AsyncClientImpl::localIP() const {
-#if ESP_IDF_VERSION_MAJOR < 5
-  return IPAddress(getLocalAddress());
-#else
-  if (!_pcb) {
-    return IPAddress();
-  }
-  IPAddress ip;
-  ip.from_ip_addr_t(&(_pcb->local_ip));
-  return ip;
-#endif
+  return _pcb ? to_IPAddress(_pcb->local_ip) : IPAddress();
 }
 #endif
 
@@ -1404,7 +1349,7 @@ bool AsyncClient::connect(const char *host, uint16_t port) {
 bool AsyncClient::connect(const IPAddress &ip, uint16_t port) {
   return _impl && _impl->connect(ip, port);
 }
-#if LWIP_IPV6 && ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 bool AsyncClient::connect(const IPv6Address &ip, uint16_t port) {
   return _impl && _impl->connect(ip, port);
 }
@@ -1537,7 +1482,7 @@ ip6_addr_t AsyncClient::getLocalAddress6() const {
   return _impl->getLocalAddress6();
 }
 #ifdef ARDUINO
-#if ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 IPv6Address AsyncClient::remoteIP6() const {
   return _impl->remoteIP6();
 }
@@ -1655,27 +1600,11 @@ AsyncServer::AsyncServer(ip_addr_t addr, uint16_t port) : _impl(make_shared_noth
 
 #ifdef ARDUINO
 AsyncServer::AsyncServer(IPAddress addr, uint16_t port) {
-  ip_addr_t a;
-#if ESP_IDF_VERSION_MAJOR < 5
-#if LWIP_IPV4 && LWIP_IPV6
-  a.type = IPADDR_TYPE_V4;
-  a.u_addr.ip4.addr = addr;
-#else
-  a.addr = addr;
-#endif
-#else
-  addr.to_ip_addr_t(&a);
-#endif
-  _impl = make_shared_nothrow<AsyncServerImpl>(this, a, port);
+  _impl = make_shared_nothrow<AsyncServerImpl>(this, to_ip_addr(addr), port);
 }
-#if ESP_IDF_VERSION_MAJOR < 5 && __has_include(<IPv6Address.h>) && LWIP_IPV6
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 AsyncServer::AsyncServer(IPv6Address addr, uint16_t port) {
-  auto ipaddr = static_cast<const uint32_t *>(addr);
-  ip_addr_t a = IPADDR6_INIT(ipaddr[0], ipaddr[1], ipaddr[2], ipaddr[3]);
-#if LWIP_IPV4 && LWIP_IPV6
-  a.type = IPADDR_TYPE_V6;
-#endif
-  _impl = make_shared_nothrow<AsyncServerImpl>(this, a, port);
+  _impl = make_shared_nothrow<AsyncServerImpl>(this, to_ip_addr(addr), port);
 }
 #endif
 #endif
