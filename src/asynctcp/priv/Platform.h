@@ -6,11 +6,11 @@
 #include "asynctcp/Config.h"
 
 /*
-  Every platform check lives here: the framework headers and shims, and what each platform's
-  FreeRTOS offers.  Other code tests these, never the platform, with one exception: Logging.h,
-  whose backends speak to the platform directly.  A platform missing from a table is not
-  supported yet.  This header includes only Config.h and framework headers, so any of our
-  headers can include it.
+  Every platform check lives here: the framework headers and shims, the features each platform
+  has (ASYNC_TCP_HAS_*), and the queue guard and async task the library uses.  Other code tests
+  these, never the platform, with one exception: Logging.h, whose backends speak to the platform
+  directly.  A platform missing from a table is not supported yet.  This header includes only
+  Config.h and framework headers, so any of our headers can include it.
 */
 
 /**
@@ -43,8 +43,10 @@ inline unsigned long micros() {
 #endif
 
 /**
- * FreeRTOS: its headers are included, and:
+ * FreeRTOS
  *
+ * ASYNC_TCP_HAS_FREERTOS:          the async task can be a FreeRTOS task; if so, its headers are
+ *                                  included, and:
  * ASYNC_TCP_HAS_TASK_WDT:          ESP-IDF's task watchdog.
  * ASYNC_TCP_PIN_TASKS_WITH:        how a task is kept to one core, if at all.
  * ASYNC_TCP_CORE_ID():             the core the caller runs on.
@@ -53,6 +55,7 @@ inline unsigned long micros() {
 #define ASYNC_TCP_PIN_TASKS_WITH_NOTHING        0
 #define ASYNC_TCP_PIN_TASKS_WITH_PINNED_TO_CORE 1  // xTaskCreatePinnedToCore()
 #if defined(ESP_PLATFORM)
+#define ASYNC_TCP_HAS_FREERTOS 1
 extern "C" {
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -67,6 +70,7 @@ extern "C" {
 #define ASYNC_TCP_CORE_ID()        xPortGetCoreID()
 #define ASYNC_TCP_DEFAULT_PRIORITY 10
 #elif defined(LIBRETINY)
+#define ASYNC_TCP_HAS_FREERTOS 1
 extern "C" {
 #include <FreeRTOS.h>
 #include <semphr.h>
@@ -76,4 +80,24 @@ extern "C" {
 #define ASYNC_TCP_PIN_TASKS_WITH   ASYNC_TCP_PIN_TASKS_WITH_NOTHING
 #define ASYNC_TCP_CORE_ID()        xPortGetCoreID()
 #define ASYNC_TCP_DEFAULT_PRIORITY 10
+#else
+#define ASYNC_TCP_HAS_FREERTOS 0
+#endif
+
+/**
+ * Queue guard: what keeps the LwIP callbacks and the async task apart
+ */
+#if ASYNC_TCP_HAS_FREERTOS
+#define ASYNC_TCP_QUEUE_GUARD "asynctcp/priv/queue_guard/FreeRTOS.h"
+#else
+#error "AsyncTCP: no queue guard for this platform yet"
+#endif
+
+/**
+ * Async task: what runs the callbacks
+ */
+#if ASYNC_TCP_HAS_FREERTOS
+#define ASYNC_TCP_ASYNC_TASK "asynctcp/priv/async_task/FreeRTOS.h"
+#else
+#error "AsyncTCP: no async task for this platform yet"
 #endif

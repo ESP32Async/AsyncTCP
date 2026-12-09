@@ -2,9 +2,6 @@
 // Copyright 2016-2026 Hristo Gochkov, Mathieu Carbou, Emil Muratov, Will Miles
 
 #include "AsyncTCP.h"
-#include "asynctcp/Config.h"
-#include "asynctcp/priv/Logging.h"
-#include "asynctcp/priv/util/SimpleIntrusiveList.h"
 
 #include <algorithm>
 #include <cassert>
@@ -23,22 +20,40 @@ extern "C" {
 #include "lwip/priv/tcpip_priv.h"
 }
 
+#include "asynctcp/Config.h"
 #include "asynctcp/priv/AsyncClientImpl.h"
 #include "asynctcp/priv/AsyncServerImpl.h"
 #include "asynctcp/priv/Event.h"
+#include "asynctcp/priv/Logging.h"
 #include "asynctcp/priv/LwipLock.h"
 #include "asynctcp/priv/Macros.h"
 #include "asynctcp/priv/Platform.h"
 #include "asynctcp/priv/util/MakeSharedNothrow.h"
+#include "asynctcp/priv/util/SimpleIntrusiveList.h"
 
-#define ASYNC_TCP_TASK_WDT (CONFIG_ASYNC_TCP_USE_WDT && ASYNC_TCP_HAS_TASK_WDT)
+/*
+  The queue guard and async task that asynctcp/priv/Platform.h chooses.
 
-#if ASYNC_TCP_TASK_WDT
-#include "esp_task_wdt.h"
-#define ASYNC_TCP_MAX_TASK_SLEEP (pdMS_TO_TICKS(1000 * CONFIG_ESP_TASK_WDT_TIMEOUT_S) / 4)
-#else
-#define ASYNC_TCP_MAX_TASK_SLEEP portMAX_DELAY
-#endif
+  A queue_guard/ header provides:
+
+  - queue_guard: holds the queue lock for its lifetime.  The if_created form takes nothing if
+    the lock was never created, and converts to false when it holds nothing.
+  - queue_guard_init(): creates the lock; false if it cannot.
+
+  An async_task/ header provides:
+
+  - async_task_wake(): has the task call async_service_event() until it returns false.
+  - async_task_start(): calls queue_guard_init() and readies the task; false if either cannot.
+*/
+
+// Defined below: handles the next queued event.  False once the queue is empty.
+ASYNCTCP_ALWAYS_INLINE bool async_service_event();
+
+// Provided by the queue_guard/ header, for the async_task/ header.
+inline bool queue_guard_init();
+
+#include ASYNC_TCP_QUEUE_GUARD
+#include ASYNC_TCP_ASYNC_TASK
 
 /*
   TCP poll interval is specified in terms of the TCP coarse timer interval, which is called twice a second
@@ -68,49 +83,7 @@ public:
   static void __attribute__((visibility("internal"))) tcp_dns_found(const char *name, const ip_addr_t *ipaddr, void *arg);
 };
 
-namespace {
-// Global queue mutex
-static SemaphoreHandle_t _async_queue_mutex = nullptr;
-
-// Created by _start_async_task(), which every path that can queue an event passes first.
-// Unsynchronized, as _start_async_task() always has been.
-static bool _init_queue_mutex() {
-  if (!_async_queue_mutex) {
-    _async_queue_mutex = xSemaphoreCreateMutex();
-    if (!_async_queue_mutex) {
-      async_tcp_log_e("Failed to create the queue mutex");
-    }
-  }
-  return _async_queue_mutex != nullptr;
-}
-
-// Guard class for the global queue
-class queue_mutex_guard {
-  bool holds_mutex;
-
-public:
-  // For paths that can only run once _start_async_task() has succeeded.
-  ASYNCTCP_ALWAYS_INLINE queue_mutex_guard() : holds_mutex(xSemaphoreTake(_async_queue_mutex, portMAX_DELAY)) {};
-  // For paths that can run before it ever has: takes nothing if the mutex was never created,
-  // in which case nothing can have been queued and no task is reading.
-  enum if_created_t {
-    if_created
-  };
-  ASYNCTCP_ALWAYS_INLINE explicit queue_mutex_guard(if_created_t) : holds_mutex(_async_queue_mutex && xSemaphoreTake(_async_queue_mutex, portMAX_DELAY)){};
-  ASYNCTCP_ALWAYS_INLINE ~queue_mutex_guard() {
-    if (holds_mutex) {
-      xSemaphoreGive(_async_queue_mutex);
-    }
-  };
-  inline explicit operator bool() const {
-    return holds_mutex;
-  };
-};
-
-}  // anonymous namespace
-
 static SimpleIntrusiveList<lwip_tcp_event_packet_t> _async_queue;
-static TaskHandle_t _async_service_task_handle = NULL;
 
 static uint32_t _xor_shift_state = 31;  // any nonzero seed will do
 static uint32_t _xor_shift_next() {
@@ -132,14 +105,14 @@ static inline void _send_async_event(lwip_tcp_event_packet_t *e) {
   ASYNCTCP_ASSERT(e != nullptr);
   ASYNCTCP_ASSERT(e->impl != nullptr);
   _async_queue.push_back(e);
-  xTaskNotifyGive(_async_service_task_handle);
+  async_task_wake();
 }
 
 static inline void _prepend_async_event(lwip_tcp_event_packet_t *e) {
   ASYNCTCP_ASSERT(e != nullptr);
   ASYNCTCP_ASSERT(e->impl != nullptr);
   _async_queue.push_front(e);
-  xTaskNotifyGive(_async_service_task_handle);
+  async_task_wake();
 }
 
 static inline lwip_tcp_event_packet_t *_get_async_event() {
@@ -149,7 +122,7 @@ static inline lwip_tcp_event_packet_t *_get_async_event() {
   lwip_tcp_event_packet_t *discarded = nullptr;
 
   {
-    queue_mutex_guard guard;
+    queue_guard guard;
     while (1) {
       lwip_tcp_event_packet_t *e = _async_queue.pop_front();
 
@@ -220,10 +193,19 @@ static inline lwip_tcp_event_packet_t *_get_async_event() {
   return result;
 }
 
+ASYNCTCP_ALWAYS_INLINE bool async_service_event() {
+  lwip_tcp_event_packet_t *packet = _get_async_event();
+  if (!packet) {
+    return false;
+  }
+  async_tcp_log_elapsed("handle_async_event", AsyncTCP_detail::handle_async_event(packet));
+  return true;
+}
+
 static size_t _remove_events_for_client(AsyncClientImpl *client, lwip_tcp_event_packet_t *terminal_event = nullptr) {
   lwip_tcp_event_packet_t *removed_event_chain;
   {
-    queue_mutex_guard guard(queue_mutex_guard::if_created);
+    queue_guard guard(queue_guard::if_created);
     if (!guard) {
       // Never started, so nothing can have been queued.  A terminal event comes from an
       // LwIP callback, and a bound pcb implies a started task.
@@ -289,72 +271,6 @@ void AsyncTCP_detail::handle_async_event(lwip_tcp_event_packet_t *e) {
   _free_event(e);
 }
 
-static void _async_service_task(void *pvParameters) {
-  async_tcp_log_d("Task 'async_tcp' started on core %d", static_cast<int>(ASYNC_TCP_CORE_ID()));
-#if ASYNC_TCP_TASK_WDT
-  if (esp_task_wdt_add(NULL) != ESP_OK) {
-    async_tcp_log_w("Failed to add async task to WDT");
-  }
-#endif
-  for (;;) {
-    while (auto packet = _get_async_event()) {
-      async_tcp_log_elapsed("handle_async_event", AsyncTCP_detail::handle_async_event(packet));
-#if ASYNC_TCP_TASK_WDT
-      esp_task_wdt_reset();
-#endif
-    }
-    // queue is empty
-    // DEBUG_PRINTF("Async task waiting 0x%08",(intptr_t)_async_queue_head);
-    ulTaskNotifyTake(pdTRUE, ASYNC_TCP_MAX_TASK_SLEEP);
-    // DEBUG_PRINTF("Async task woke = %d 0x%08x",q, (intptr_t)_async_queue_head);
-#if ASYNC_TCP_TASK_WDT
-    esp_task_wdt_reset();
-#endif
-  }
-#if ASYNC_TCP_TASK_WDT
-  esp_task_wdt_delete(NULL);
-#endif
-  vTaskDelete(NULL);
-  _async_service_task_handle = NULL;
-}
-
-/*
-static void _stop_async_task(){
-    if(_async_service_task_handle){
-        vTaskDelete(_async_service_task_handle);
-        _async_service_task_handle = NULL;
-    }
-}
-*/
-
-static bool customTaskCreateUniversal(
-  TaskFunction_t pxTaskCode, const char *const pcName, const uint32_t usStackDepth, void *const pvParameters, UBaseType_t uxPriority,
-  TaskHandle_t *const pxCreatedTask, const BaseType_t xCoreID
-) {
-#if ASYNC_TCP_PIN_TASKS_WITH == ASYNC_TCP_PIN_TASKS_WITH_PINNED_TO_CORE
-  if (xCoreID >= 0 && xCoreID < 2) {
-    return xTaskCreatePinnedToCore(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxCreatedTask, xCoreID);
-  }
-#endif
-  return xTaskCreate(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxCreatedTask);
-}
-
-static bool _start_async_task() {
-  if (!_init_queue_mutex()) {
-    return false;
-  }
-
-  if (!_async_service_task_handle) {
-    customTaskCreateUniversal(
-      _async_service_task, "async_tcp", CONFIG_ASYNC_TCP_STACK_SIZE, NULL, CONFIG_ASYNC_TCP_PRIORITY, &_async_service_task_handle, CONFIG_ASYNC_TCP_RUNNING_CORE
-    );
-    if (!_async_service_task_handle) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /*
  * LwIP Callbacks
  * */
@@ -402,7 +318,7 @@ static int8_t _tcp_connected(void *arg, tcp_pcb *pcb, int8_t err) {
   e->connected.pcb = pcb;
   e->connected.err = err;
   client->_rx_last_packet = millis();
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
   return ERR_OK;
 }
@@ -415,7 +331,7 @@ int8_t AsyncTCP_detail::tcp_poll(void *arg, struct tcp_pcb *pcb) {
 
   // throttle polling events queueing when event queue is getting filled up, let it handle _onack's
   {
-    queue_mutex_guard guard;
+    queue_guard guard;
     // async_tcp_log_d("qs:%u", _async_queue.size());
     if (_async_queue.size() > (_xor_shift_next() % CONFIG_ASYNC_TCP_QUEUE_SIZE / 2 + CONFIG_ASYNC_TCP_QUEUE_SIZE / 4)) {
       async_tcp_log_d("throttling");
@@ -432,7 +348,7 @@ int8_t AsyncTCP_detail::tcp_poll(void *arg, struct tcp_pcb *pcb) {
   }
   e->poll.pcb = pcb;
 
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
   return ERR_OK;
 }
@@ -457,7 +373,7 @@ int8_t AsyncTCP_detail::tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb
     e->fin.err = err;
   }
 
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
   return ERR_OK;
 }
@@ -481,7 +397,7 @@ int8_t AsyncTCP_detail::tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len) {
   }
   client->_rx_last_packet = now;
 
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
   return ERR_OK;
 }
@@ -547,7 +463,7 @@ void AsyncTCP_detail::tcp_dns_found(const char *name, const ip_addr_t *ipaddr, v
     return;
   }
   e->error.err = resolved ? ERR_CONN : -55;
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
 }
 
@@ -622,7 +538,7 @@ AsyncClient::AsyncClient(tcp_pcb *pcb) : _impl(make_shared_nothrow<AsyncClientIm
     // The pcb's callbacks queue events, so the task must be there to take them.
     if (!_impl) {
       async_tcp_log_e("failed to allocate client");
-    } else if (!_start_async_task()) {
+    } else if (!async_task_start()) {
       async_tcp_log_e("failed to start task");
     } else {
       _impl->_adopt(pcb);
@@ -688,7 +604,7 @@ bool AsyncClientImpl::connect(ip_addr_t addr, uint16_t port) {
     async_tcp_log_d("previous connection not yet reported");
     return false;
   }
-  if (!_start_async_task()) {
+  if (!async_task_start()) {
     async_tcp_log_e("failed to start task");
     return false;
   }
@@ -754,7 +670,7 @@ bool AsyncClientImpl::connect(const char *host, uint16_t port) {
     return false;
   }
 
-  if (!_start_async_task()) {
+  if (!async_task_start()) {
     async_tcp_log_e("failed to start task");
     return false;
   }
@@ -1782,7 +1698,7 @@ AsyncServer::~AsyncServer() {
   _impl->end();
   // Detach: a connection accepted but not yet delivered still points at the implementation,
   // and this is how it learns there is no longer a server to hand it to.
-  queue_mutex_guard guard(queue_mutex_guard::if_created);
+  queue_guard guard(queue_guard::if_created);
   _impl->_facade = nullptr;
 }
 
@@ -1818,7 +1734,7 @@ void AsyncServerImpl::begin() {
     return;
   }
 
-  if (!_start_async_task()) {
+  if (!async_task_start()) {
     async_tcp_log_e("failed to start task");
     return;
   }
@@ -1888,7 +1804,7 @@ void AsyncServerImpl::end() {
     // Disown anything already accepted on the session we just closed.  Bumped inside the
     // transaction, so it is ordered against tcp_accept() rather than racing it, and under
     // the queue mutex, so it is ordered against the dequeue.
-    queue_mutex_guard guard(queue_mutex_guard::if_created);
+    queue_guard guard(queue_guard::if_created);
     ++_epoch;
     return ERR_OK;
   });
@@ -1943,7 +1859,7 @@ int8_t AsyncTCP_detail::tcp_accept(void *arg, tcp_pcb *pcb, int8_t err) {
   e->server = server->shared_from_this();  // Lock server impl in scope
   e->accept.epoch = server->_epoch;        // And remember in case it's end()ed
 
-  queue_mutex_guard guard;
+  queue_guard guard;
   _prepend_async_event(e);
   return ERR_OK;
 }

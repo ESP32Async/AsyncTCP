@@ -22,3 +22,6 @@
  * to avoid the extra function call overhead.
 */
 #define ASYNCTCP_ALWAYS_INLINE __attribute__((always_inline)) inline
+
+// For header functions on cold paths, which `inline` would otherwise invite into every caller.
+#define ASYNCTCP_NOINLINE __attribute__((noinline)) inline
