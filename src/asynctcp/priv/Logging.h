@@ -39,6 +39,59 @@
 #define async_tcp_log_v(format, ...) log_v(format, ##__VA_ARGS__)
 
 /**
+ * ets_printf, for ESP8266: no dependency on the global Serial object.
+ * Format strings are stored in PROGMEM and copied to a stack buffer.
+ */
+#elif defined(ESP8266)
+#include <ets_sys.h>
+#include <pgmspace.h>
+// define log levels
+#define ASYNC_TCP_LOG_NONE    0 /*!< No log output */
+#define ASYNC_TCP_LOG_ERROR   1 /*!< Critical errors, software module can not recover on its own */
+#define ASYNC_TCP_LOG_WARN    2 /*!< Error conditions from which recovery measures have been taken */
+#define ASYNC_TCP_LOG_INFO    3 /*!< Information messages which describe normal flow of events */
+#define ASYNC_TCP_LOG_DEBUG   4 /*!< Extra information which is not necessary for normal use (values, pointers, sizes, etc). */
+#define ASYNC_TCP_LOG_VERBOSE 5 /*!< Verbose information for debugging purposes */
+// set default log level
+#ifndef ASYNCTCP_LOG_LEVEL
+#define ASYNCTCP_LOG_LEVEL ASYNC_TCP_LOG_NONE
+#endif
+// helper macro to copy PROGMEM format string to stack and call ets_printf
+// level is a char literal ('E', 'W', etc.) to avoid RAM usage from string literals
+#define async_tcp_log_pgm(level, format, ...)                                        \
+  do {                                                                               \
+    static const char async_tcp_log_fmt[] PROGMEM = "%c async_tcp %d: " format "\n"; \
+    char async_tcp_log_buf[sizeof(async_tcp_log_fmt)];                               \
+    strcpy_P(async_tcp_log_buf, async_tcp_log_fmt);                                  \
+    ets_printf(async_tcp_log_buf, level, __LINE__, ##__VA_ARGS__);                   \
+  } while (0)
+#if ASYNCTCP_LOG_LEVEL >= ASYNC_TCP_LOG_ERROR
+#define async_tcp_log_e(format, ...) async_tcp_log_pgm('E', format, ##__VA_ARGS__)
+#else
+#define async_tcp_log_e(format, ...)
+#endif
+#if ASYNCTCP_LOG_LEVEL >= ASYNC_TCP_LOG_WARN
+#define async_tcp_log_w(format, ...) async_tcp_log_pgm('W', format, ##__VA_ARGS__)
+#else
+#define async_tcp_log_w(format, ...)
+#endif
+#if ASYNCTCP_LOG_LEVEL >= ASYNC_TCP_LOG_INFO
+#define async_tcp_log_i(format, ...) async_tcp_log_pgm('I', format, ##__VA_ARGS__)
+#else
+#define async_tcp_log_i(format, ...)
+#endif
+#if ASYNCTCP_LOG_LEVEL >= ASYNC_TCP_LOG_DEBUG
+#define async_tcp_log_d(format, ...) async_tcp_log_pgm('D', format, ##__VA_ARGS__)
+#else
+#define async_tcp_log_d(format, ...)
+#endif
+#if ASYNCTCP_LOG_LEVEL >= ASYNC_TCP_LOG_VERBOSE
+#define async_tcp_log_v(format, ...) async_tcp_log_pgm('V', format, ##__VA_ARGS__)
+#else
+#define async_tcp_log_v(format, ...)
+#endif
+
+/**
  * ESP-IDF's ESP_LOGE() .. ESP_LOGV()
  */
 #elif defined(ESP_PLATFORM)

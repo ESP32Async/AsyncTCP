@@ -34,7 +34,7 @@ inline unsigned long micros() {
   return static_cast<unsigned long>(esp_timer_get_time());
 }
 #endif
-#elif defined(LIBRETINY)
+#elif defined(LIBRETINY) || defined(ESP8266)
 #include <Arduino.h>
 #else
 #error "AsyncTCP: this platform is not supported yet"
@@ -126,6 +126,14 @@ inline IPAddress to_IPAddress(const ip_addr_t &addr) {
   ip.from_ip_addr_t(&addr);
   return ip;
 }
+#elif defined(ESP8266)
+// A wrapper around ip_addr_t
+inline ip_addr_t to_ip_addr(const IPAddress &ip) {
+  return ip;
+}
+inline IPAddress to_IPAddress(const ip_addr_t &addr) {
+  return IPAddress(addr);
+}
 #else
 #error "AsyncTCP: no IPAddress conversion for this platform yet"
 #endif
@@ -144,6 +152,8 @@ inline ip_addr_t to_ip_addr(const IPv6Address &ip) {
  */
 #if ASYNC_TCP_HAS_FREERTOS
 #define ASYNC_TCP_QUEUE_GUARD "asynctcp/priv/queue_guard/FreeRTOS.h"
+#elif defined(ESP8266)  // cooperative: nothing to exclude
+#define ASYNC_TCP_QUEUE_GUARD "asynctcp/priv/queue_guard/Null.h"
 #else
 #error "AsyncTCP: no queue guard for this platform yet"
 #endif
@@ -155,6 +165,8 @@ inline ip_addr_t to_ip_addr(const IPv6Address &ip) {
 #define ASYNC_TCP_ASYNC_TASK "asynctcp/priv/async_task/Manual.h"
 #elif ASYNC_TCP_HAS_FREERTOS
 #define ASYNC_TCP_ASYNC_TASK "asynctcp/priv/async_task/FreeRTOS.h"
+#elif defined(ESP8266)
+#define ASYNC_TCP_ASYNC_TASK "asynctcp/priv/async_task/Scheduler.h"
 #else
 #error "AsyncTCP: no async task for this platform; build with CONFIG_ASYNC_TCP_MANUAL_SERVICE=1 and call AsyncTCP_service()"
 #endif
