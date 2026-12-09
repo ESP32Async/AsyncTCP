@@ -19,6 +19,7 @@
 #define CONFIG_ASYNC_TCP_USE_WDT 1
 #endif
 
+// The async task's stack, in bytes on every platform
 #ifndef CONFIG_ASYNC_TCP_STACK_SIZE
 #define CONFIG_ASYNC_TCP_STACK_SIZE 8192 * 2
 #endif

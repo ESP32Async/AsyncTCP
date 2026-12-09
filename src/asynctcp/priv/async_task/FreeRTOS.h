@@ -10,6 +10,9 @@
 #include "asynctcp/priv/Macros.h"
 #include "asynctcp/priv/Platform.h"
 
+// CONFIG_ASYNC_TCP_STACK_SIZE is in bytes.
+#define ASYNC_TCP_STACK_DEPTH (CONFIG_ASYNC_TCP_STACK_SIZE / ASYNC_TCP_FREERTOS_STACK_UNIT)
+
 #define ASYNC_TCP_TASK_WDT (CONFIG_ASYNC_TCP_USE_WDT && ASYNC_TCP_HAS_TASK_WDT)
 
 #if ASYNC_TCP_TASK_WDT
@@ -90,7 +93,7 @@ ASYNCTCP_NOINLINE bool async_task_start() {
 
   if (!async_task_handle()) {
     customTaskCreateUniversal(
-      async_task_main, "async_tcp", CONFIG_ASYNC_TCP_STACK_SIZE, NULL, CONFIG_ASYNC_TCP_PRIORITY, &async_task_handle(), CONFIG_ASYNC_TCP_RUNNING_CORE
+      async_task_main, "async_tcp", ASYNC_TCP_STACK_DEPTH, NULL, CONFIG_ASYNC_TCP_PRIORITY, &async_task_handle(), CONFIG_ASYNC_TCP_RUNNING_CORE
     );
     if (!async_task_handle()) {
       return false;

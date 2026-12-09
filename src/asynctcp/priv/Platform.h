@@ -60,6 +60,7 @@ inline unsigned long micros() {
  *
  * ASYNC_TCP_HAS_FREERTOS:          the async task can be a FreeRTOS task; if so, its headers are
  *                                  included, and:
+ * ASYNC_TCP_FREERTOS_STACK_UNIT:   bytes per unit of the stack depth task creation takes.
  * ASYNC_TCP_HAS_TASK_WDT:          ESP-IDF's task watchdog.
  * ASYNC_TCP_PIN_TASKS_WITH:        how a task is kept to one core, if at all.
  * ASYNC_TCP_CORE_ID():             the core the caller runs on.
@@ -74,7 +75,8 @@ extern "C" {
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 }
-#define ASYNC_TCP_HAS_TASK_WDT 1
+#define ASYNC_TCP_FREERTOS_STACK_UNIT 1
+#define ASYNC_TCP_HAS_TASK_WDT        1
 #ifdef CONFIG_FREERTOS_UNICORE
 #define ASYNC_TCP_PIN_TASKS_WITH ASYNC_TCP_PIN_TASKS_WITH_NOTHING
 #else
@@ -89,10 +91,11 @@ extern "C" {
 #include <semphr.h>
 #include <task.h>
 }
-#define ASYNC_TCP_HAS_TASK_WDT     0
-#define ASYNC_TCP_PIN_TASKS_WITH   ASYNC_TCP_PIN_TASKS_WITH_NOTHING
-#define ASYNC_TCP_CORE_ID()        xPortGetCoreID()
-#define ASYNC_TCP_DEFAULT_PRIORITY 10
+#define ASYNC_TCP_FREERTOS_STACK_UNIT sizeof(StackType_t)
+#define ASYNC_TCP_HAS_TASK_WDT        0
+#define ASYNC_TCP_PIN_TASKS_WITH      ASYNC_TCP_PIN_TASKS_WITH_NOTHING
+#define ASYNC_TCP_CORE_ID()           xPortGetCoreID()
+#define ASYNC_TCP_DEFAULT_PRIORITY    10
 #else
 #define ASYNC_TCP_HAS_FREERTOS 0
 #endif
