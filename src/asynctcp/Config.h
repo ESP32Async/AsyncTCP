@@ -23,8 +23,9 @@
 #define CONFIG_ASYNC_TCP_STACK_SIZE 8192 * 2
 #endif
 
+// The default depends on the platform's FreeRTOS: see asynctcp/priv/Platform.h
 #ifndef CONFIG_ASYNC_TCP_PRIORITY
-#define CONFIG_ASYNC_TCP_PRIORITY 10
+#define CONFIG_ASYNC_TCP_PRIORITY ASYNC_TCP_DEFAULT_PRIORITY
 #endif
 
 #ifndef CONFIG_ASYNC_TCP_QUEUE_SIZE

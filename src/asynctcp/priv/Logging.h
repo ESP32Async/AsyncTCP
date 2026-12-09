@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "asynctcp/priv/Platform.h"
+
 #include <cinttypes>
 
 #ifdef CONFIG_ASYNC_TCP_LOG_CUSTOM
@@ -20,50 +22,35 @@
 #define async_tcp_log_v(format, ...) Serial.printf("V async_tcp %s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__);
 
 #else
-// Framework-based logging
+// Platform logging.  Its backends speak to the platform directly, so the choice stays here
+// rather than in asynctcp/priv/Platform.h.
 
 /**
- * LibreTiny specific configurations
+ * The framework's log_e() .. log_v(): arduino-esp32 (unless USE_ESP_IDF_LOG) and LibreTiny
  */
-#if defined(LIBRETINY)
-#include <Arduino.h>
-#define async_tcp_log_e(format, ...) log_e(format, ##__VA_ARGS__)
-#define async_tcp_log_w(format, ...) log_w(format, ##__VA_ARGS__)
-#define async_tcp_log_i(format, ...) log_i(format, ##__VA_ARGS__)
-#define async_tcp_log_d(format, ...) log_d(format, ##__VA_ARGS__)
-#define async_tcp_log_v(format, ...) log_v(format, ##__VA_ARGS__)
-
-/**
- * Arduino specific configurations
- */
-#elif defined(ARDUINO)
-#if defined(USE_ESP_IDF_LOG)
-#include <esp_log.h>
-#define async_tcp_log_e(format, ...) ESP_LOGE("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
-#define async_tcp_log_w(format, ...) ESP_LOGW("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
-#define async_tcp_log_i(format, ...) ESP_LOGI("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
-#define async_tcp_log_d(format, ...) ESP_LOGD("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
-#define async_tcp_log_v(format, ...) ESP_LOGV("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
-#else
+#if (defined(ESP_PLATFORM) && defined(ARDUINO) && !defined(USE_ESP_IDF_LOG)) || defined(LIBRETINY)
+#if defined(ESP_PLATFORM)
 #include <esp32-hal-log.h>
+#endif
 #define async_tcp_log_e(format, ...) log_e(format, ##__VA_ARGS__)
 #define async_tcp_log_w(format, ...) log_w(format, ##__VA_ARGS__)
 #define async_tcp_log_i(format, ...) log_i(format, ##__VA_ARGS__)
 #define async_tcp_log_d(format, ...) log_d(format, ##__VA_ARGS__)
 #define async_tcp_log_v(format, ...) log_v(format, ##__VA_ARGS__)
-#endif  // USE_ESP_IDF_LOG
 
 /**
- * ESP-IDF specific configurations
+ * ESP-IDF's ESP_LOGE() .. ESP_LOGV()
  */
-#else
+#elif defined(ESP_PLATFORM)
 #include <esp_log.h>
 #define async_tcp_log_e(format, ...) ESP_LOGE("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
 #define async_tcp_log_w(format, ...) ESP_LOGW("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
 #define async_tcp_log_i(format, ...) ESP_LOGI("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
 #define async_tcp_log_d(format, ...) ESP_LOGD("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
 #define async_tcp_log_v(format, ...) ESP_LOGV("async_tcp", "%s() %d: " format, __FUNCTION__, __LINE__, ##__VA_ARGS__)
-#endif  // !LIBRETINY && !ARDUINO
+#else
+#error "AsyncTCP: no logging for this platform yet"
+#endif
 
 #endif  // CONFIG_ASYNC_TCP_LOG_CUSTOM
 
@@ -71,7 +58,7 @@
  * async_tcp_log_elapsed
  * Log the time elapsed in a given statement (typically the user callbacks).  Useful for performance monitoring and debugging.
  * The complex gate is because micros() is opaque to the compiler and cannot be optimized away when unused, so we
- * only enable this feature if verbose logging is enabled.  The including file must provide micros().
+ * only enable this feature if verbose logging is enabled.
  */
 #if defined(CONFIG_ASYNC_TCP_DEBUG) || defined(CONFIG_ASYNC_TCP_LOG_CUSTOM) || (defined(CORE_DEBUG_LEVEL) && (CORE_DEBUG_LEVEL >= 5)) \
   || (defined(LOG_LOCAL_LEVEL) && (LOG_LOCAL_LEVEL >= 5))

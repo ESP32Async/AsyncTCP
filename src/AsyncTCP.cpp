@@ -13,59 +13,6 @@
 #include <new>
 #include <type_traits>
 
-/**
- * LibreTiny specific configurations
- */
-#if defined(LIBRETINY)
-#include <Arduino.h>
-// LibreTiny does not support IDF - disable code that expects it to be available
-#define ESP_IDF_VERSION_MAJOR (0)
-// xTaskCreatePinnedToCore is not available, force single-core operation
-#define CONFIG_FREERTOS_UNICORE 1
-// ESP watchdog is not available
-#undef CONFIG_ASYNC_TCP_USE_WDT
-#define CONFIG_ASYNC_TCP_USE_WDT 0
-#endif  // LIBRETINY
-
-/**
- * Arduino specific configurations
- */
-#if defined(ARDUINO) && !defined(LIBRETINY)
-#include <Arduino.h>
-#include <esp_idf_version.h>
-#if (ESP_IDF_VERSION_MAJOR >= 5)
-// Required for:
-// https://github.com/espressif/arduino-esp32/blob/3.0.3/libraries/Network/src/NetworkInterface.cpp#L37-L47
-#include <NetworkInterface.h>
-#endif  // ESP_IDF_VERSION_MAJOR
-#endif  // ARDUINO
-
-/**
- * ESP-IDF specific configurations
- */
-#if !defined(LIBRETINY) && !defined(ARDUINO)
-#include "esp_timer.h"
-static unsigned long millis() {
-  return (unsigned long)(esp_timer_get_time() / 1000ULL);
-}
-[[maybe_unused]]
-static unsigned long micros() {
-  return static_cast<unsigned long>(esp_timer_get_time());
-}
-#endif  // !LIBRETINY && !ARDUINO
-
-extern "C" {
-#ifndef LIBRETINY
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
-#include "freertos/task.h"
-#else
-#include <FreeRTOS.h>
-#include <semphr.h>
-#include <task.h>
-#endif
-}
-
 extern "C" {
 #include "lwip/dns.h"
 #include "lwip/err.h"
@@ -76,18 +23,17 @@ extern "C" {
 #include "lwip/priv/tcpip_priv.h"
 }
 
-#if CONFIG_ASYNC_TCP_USE_WDT
-#include "esp_task_wdt.h"
-#endif
-
 #include "asynctcp/priv/AsyncClientImpl.h"
 #include "asynctcp/priv/AsyncServerImpl.h"
 #include "asynctcp/priv/Event.h"
 #include "asynctcp/priv/LwipLock.h"
 #include "asynctcp/priv/Macros.h"
+#include "asynctcp/priv/Platform.h"
 #include "asynctcp/priv/util/MakeSharedNothrow.h"
 
-#if CONFIG_ASYNC_TCP_USE_WDT
+#define ASYNC_TCP_TASK_WDT (CONFIG_ASYNC_TCP_USE_WDT && ASYNC_TCP_HAS_TASK_WDT)
+
+#if ASYNC_TCP_TASK_WDT
 #include "esp_task_wdt.h"
 #define ASYNC_TCP_MAX_TASK_SLEEP (pdMS_TO_TICKS(1000 * CONFIG_ESP_TASK_WDT_TIMEOUT_S) / 4)
 #else
@@ -344,8 +290,8 @@ void AsyncTCP_detail::handle_async_event(lwip_tcp_event_packet_t *e) {
 }
 
 static void _async_service_task(void *pvParameters) {
-  async_tcp_log_d("Task 'async_tcp' started on core %d", static_cast<int>(xPortGetCoreID()));
-#if CONFIG_ASYNC_TCP_USE_WDT
+  async_tcp_log_d("Task 'async_tcp' started on core %d", static_cast<int>(ASYNC_TCP_CORE_ID()));
+#if ASYNC_TCP_TASK_WDT
   if (esp_task_wdt_add(NULL) != ESP_OK) {
     async_tcp_log_w("Failed to add async task to WDT");
   }
@@ -353,7 +299,7 @@ static void _async_service_task(void *pvParameters) {
   for (;;) {
     while (auto packet = _get_async_event()) {
       async_tcp_log_elapsed("handle_async_event", AsyncTCP_detail::handle_async_event(packet));
-#if CONFIG_ASYNC_TCP_USE_WDT
+#if ASYNC_TCP_TASK_WDT
       esp_task_wdt_reset();
 #endif
     }
@@ -361,11 +307,11 @@ static void _async_service_task(void *pvParameters) {
     // DEBUG_PRINTF("Async task waiting 0x%08",(intptr_t)_async_queue_head);
     ulTaskNotifyTake(pdTRUE, ASYNC_TCP_MAX_TASK_SLEEP);
     // DEBUG_PRINTF("Async task woke = %d 0x%08x",q, (intptr_t)_async_queue_head);
-#if CONFIG_ASYNC_TCP_USE_WDT
+#if ASYNC_TCP_TASK_WDT
     esp_task_wdt_reset();
 #endif
   }
-#if CONFIG_ASYNC_TCP_USE_WDT
+#if ASYNC_TCP_TASK_WDT
   esp_task_wdt_delete(NULL);
 #endif
   vTaskDelete(NULL);
@@ -385,15 +331,12 @@ static bool customTaskCreateUniversal(
   TaskFunction_t pxTaskCode, const char *const pcName, const uint32_t usStackDepth, void *const pvParameters, UBaseType_t uxPriority,
   TaskHandle_t *const pxCreatedTask, const BaseType_t xCoreID
 ) {
-#ifndef CONFIG_FREERTOS_UNICORE
+#if ASYNC_TCP_PIN_TASKS_WITH == ASYNC_TCP_PIN_TASKS_WITH_PINNED_TO_CORE
   if (xCoreID >= 0 && xCoreID < 2) {
     return xTaskCreatePinnedToCore(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxCreatedTask, xCoreID);
-  } else {
-#endif
-    return xTaskCreate(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxCreatedTask);
-#ifndef CONFIG_FREERTOS_UNICORE
   }
 #endif
+  return xTaskCreate(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxCreatedTask);
 }
 
 static bool _start_async_task() {

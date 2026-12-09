@@ -5,6 +5,7 @@
 
 #include "asynctcp/AsyncClient.h"
 #include "asynctcp/priv/Macros.h"
+#include "asynctcp/priv/Platform.h"
 
 #include <memory>
 
