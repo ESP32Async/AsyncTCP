@@ -2,6 +2,7 @@
 // Polls may be dropped or merged, and acks merged and moved among the data; nothing else
 // may be dropped, repeated or reordered within a connection.
 
+#include "asynctcp/Config.h"
 #include "fixtures.h"
 
 #include <cstdio>

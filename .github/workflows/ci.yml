@@ -123,6 +123,9 @@ jobs:
             board: generic-rtl8710bn-2mb-788k
             pio_version: "<6.2"
 
+          - env: ci-arduino-esp8266
+            board: d1_mini
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7

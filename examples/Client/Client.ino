@@ -3,7 +3,11 @@
 
 #include <Arduino.h>
 #include <AsyncTCP.h>
+#ifdef ESP8266
+#include <ESP8266WiFi.h>
+#else
 #include <WiFi.h>
+#endif
 
 // Run a server at the root of the project with:
 // > python3 -m http.server 3333
@@ -15,7 +19,11 @@
 #define WIFI_SSID "IoT"
 
 // 16 slots on esp32 (CONFIG_LWIP_MAX_ACTIVE_TCP)
+#ifdef CONFIG_LWIP_MAX_ACTIVE_TCP
 #define MAX_CLIENTS CONFIG_LWIP_MAX_ACTIVE_TCP
+#else
+#define MAX_CLIENTS MEMP_NUM_TCP_PCB
+#endif
 // #define MAX_CLIENTS 1
 
 size_t permits = MAX_CLIENTS;

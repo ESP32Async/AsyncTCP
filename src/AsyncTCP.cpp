@@ -2,70 +2,13 @@
 // Copyright 2016-2026 Hristo Gochkov, Mathieu Carbou, Emil Muratov, Will Miles
 
 #include "AsyncTCP.h"
-#include "AsyncTCPLogging.h"
-#include "AsyncTCPSimpleIntrusiveList.h"
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <memory>
+#include <new>
 #include <type_traits>
-
-/**
- * Assertion macros
- * ESP-IDF leaves assertions on by default; we prefer the opposite as performance in this layer is critical.
- */
-#ifdef CONFIG_ASYNC_TCP_ASSERTIONS
-#define ASYNCTCP_ASSERT(x) assert(x)
-#else
-#define ASYNCTCP_ASSERT(x) ((void)0)
-#endif
-
-/**
- * Utility macro
- *
- * Most API functions are delegated to the impl class.  Ensure the wrapped functions are always inlined
- * to avoid the extra function call overhead.
-*/
-#define ASYNCTCP_ALWAYS_INLINE __attribute__((always_inline)) inline
-
-/**
- * LibreTiny specific configurations
- */
-#if defined(LIBRETINY)
-#include <Arduino.h>
-// LibreTiny does not support IDF - disable code that expects it to be available
-#define ESP_IDF_VERSION_MAJOR (0)
-// xTaskCreatePinnedToCore is not available, force single-core operation
-#define CONFIG_FREERTOS_UNICORE 1
-// ESP watchdog is not available
-#undef CONFIG_ASYNC_TCP_USE_WDT
-#define CONFIG_ASYNC_TCP_USE_WDT 0
-#endif  // LIBRETINY
-
-/**
- * Arduino specific configurations
- */
-#if defined(ARDUINO) && !defined(LIBRETINY)
-#include <Arduino.h>
-#include <esp_idf_version.h>
-#if (ESP_IDF_VERSION_MAJOR >= 5)
-#include <NetworkInterface.h>
-#endif  // ESP_IDF_VERSION_MAJOR
-#endif  // ARDUINO
-
-/**
- * ESP-IDF specific configurations
- */
-#if !defined(LIBRETINY) && !defined(ARDUINO)
-#include "esp_timer.h"
-static unsigned long millis() {
-  return (unsigned long)(esp_timer_get_time() / 1000ULL);
-}
-[[maybe_unused]]
-static unsigned long micros() {
-  return static_cast<unsigned long>(esp_timer_get_time());
-}
-#endif  // !LIBRETINY && !ARDUINO
 
 extern "C" {
 #include "lwip/dns.h"
@@ -77,98 +20,40 @@ extern "C" {
 #include "lwip/priv/tcpip_priv.h"
 }
 
-#if CONFIG_ASYNC_TCP_USE_WDT
-#include "esp_task_wdt.h"
-#endif
-
-// Required for:
-// https://github.com/espressif/arduino-esp32/blob/3.0.3/libraries/Network/src/NetworkInterface.cpp#L37-L47
-
-#if CONFIG_ASYNC_TCP_USE_WDT
-#include "esp_task_wdt.h"
-#define ASYNC_TCP_MAX_TASK_SLEEP (pdMS_TO_TICKS(1000 * CONFIG_ESP_TASK_WDT_TIMEOUT_S) / 4)
-#else
-#define ASYNC_TCP_MAX_TASK_SLEEP portMAX_DELAY
-#endif
-
-/**
- * async_tcp_log_elapsed
- * Log the time elapsed in a given statement (typically the user callbacks).  Useful for performance monitoring and debugging.
- * The complex gate is because micros() is opaque to the compiler and cannot be optimized away when unused, so we
- * only enable this feature if verbose logging is enabled.
- */
-#if defined(CONFIG_ASYNC_TCP_DEBUG) || defined(CONFIG_ASYNC_TCP_LOG_CUSTOM) || (defined(CORE_DEBUG_LEVEL) && (CORE_DEBUG_LEVEL >= 5)) \
-  || (defined(LOG_LOCAL_LEVEL) && (LOG_LOCAL_LEVEL >= 5))
-#define async_tcp_log_elapsed(tag, statement)                                                 \
-  {                                                                                           \
-    const uint32_t s_time = micros();                                                         \
-    statement;                                                                                \
-    async_tcp_log_v("%s took %" PRIu32 " us", tag, static_cast<uint32_t>(micros()) - s_time); \
-  }
-#else
-#define async_tcp_log_elapsed(tag, statement) \
-  { statement; }
-#endif
-
-/**
- * LwIP locking
- *
- * Utilities for managing LwIP TCP core mutexing.  Includes two features
- * - tcp_core_guard: a guard class usable when LWIP_TCPIP_CORE_LOCKING exposes the mutex for direct usage
- * - with_tcp_core_lock: a metafunction that runs a function inside the LwIP TCP core lock context, using the most efficient method available on the current build.
- *
- * https://github.com/espressif/arduino-esp32/issues/10526
- */
-namespace {
-#if LWIP_TCPIP_CORE_LOCKING
-struct tcp_core_guard {
-  inline tcp_core_guard() {
-    LOCK_TCPIP_CORE();
-  }
-  inline ~tcp_core_guard() {
-    UNLOCK_TCPIP_CORE();
-  }
-  tcp_core_guard(const tcp_core_guard &) = delete;
-  tcp_core_guard(tcp_core_guard &&) = delete;
-  tcp_core_guard &operator=(const tcp_core_guard &) = delete;
-  tcp_core_guard &operator=(tcp_core_guard &&) = delete;
-} __attribute__((unused));
-#else   // LWIP_TCPIP_CORE_LOCKING
-struct tcp_core_guard {
-} __attribute__((unused));
-#endif  // LWIP_TCPIP_CORE_LOCKING
+#include "asynctcp/Config.h"
+#include "asynctcp/priv/AsyncClientImpl.h"
+#include "asynctcp/priv/AsyncServerImpl.h"
+#include "asynctcp/priv/Event.h"
+#include "asynctcp/priv/Logging.h"
+#include "asynctcp/priv/LwipLock.h"
+#include "asynctcp/priv/Macros.h"
+#include "asynctcp/priv/Platform.h"
+#include "asynctcp/priv/util/MakeSharedNothrow.h"
+#include "asynctcp/priv/util/SimpleIntrusiveList.h"
 
 /*
-  Locking metafunction for TCP core operations.
+  The queue guard and async task that asynctcp/priv/Platform.h chooses.
 
-  Runs a function inside the LwIP context by whichever route is cheapest on this build.
-  Where the core lock exists we take it and call straight through, which avoids marshaling
-  the arguments through a message.  Where direct locking is not available, we wrap the function
-  call with tcpip_api_call.
+  A queue_guard/ header provides:
+
+  - queue_guard: holds the queue lock for its lifetime.  The if_created form takes nothing if
+    the lock was never created, and converts to false when it holds nothing.
+  - queue_guard_init(): creates the lock; false if it cannot.
+
+  An async_task/ header provides:
+
+  - async_task_wake(): has the task call async_service_event() until it returns false.
+  - async_task_start(): calls queue_guard_init() and readies the task; false if either cannot.
 */
-template<typename T> err_t with_tcp_core_lock(T &&func) {
-#if LWIP_TCPIP_CORE_LOCKING || NO_SYS
-  tcp_core_guard guard;
-  return func();
-#else
-  // The functor is reached by pointer: a reference member would leave the struct without
-  // a default constructor, and it only has to outlive the call.
-  struct call_data {
-    struct tcpip_api_call_data call;  // must be first member
-    typename std::remove_reference<T>::type *f;
-  } data;
-  data.f = &func;
-  return tcpip_api_call(
-    // The lambda here constructs a C function which perfectly forwards the call to the functor.
-    +[](struct tcpip_api_call_data *c) -> err_t {
-      return (*reinterpret_cast<call_data *>(c)->f)();
-    },
-    &data.call
-  );
-#endif
-}
 
-}  // anonymous namespace
+// Defined below: handles the next queued event.  False once the queue is empty.
+ASYNCTCP_ALWAYS_INLINE bool async_service_event();
+
+// Provided by the queue_guard/ header, for the async_task/ header.
+inline bool queue_guard_init();
+
+#include ASYNC_TCP_QUEUE_GUARD
+#include ASYNC_TCP_ASYNC_TASK
 
 /*
   TCP poll interval is specified in terms of the TCP coarse timer interval, which is called twice a second
@@ -176,62 +61,9 @@ template<typename T> err_t with_tcp_core_lock(T &&func) {
 */
 #define CONFIG_ASYNC_TCP_POLL_TIMER 1
 
-// Depth of the pending-connection queue handed to tcp_listen_with_backlog()
-#define ASYNCTCP_LISTEN_BACKLOG 5
-
 /*
  * TCP/IP Event Task
  * */
-
-typedef enum {
-  LWIP_TCP_SENT,
-  LWIP_TCP_RECV,
-  LWIP_TCP_FIN,
-  LWIP_TCP_ERROR,
-  LWIP_TCP_POLL,
-  LWIP_TCP_ACCEPT,
-  LWIP_TCP_CONNECTED
-} lwip_tcp_event_t;
-
-struct lwip_tcp_event_packet_t {
-  lwip_tcp_event_packet_t *next;
-  lwip_tcp_event_t event;
-  std::shared_ptr<AsyncClientImpl> impl;  // keeps it alive for the life of the event
-  // Only an accept carries one.  It keeps the server's implementation alive too, so a
-  // connection still in flight can always find out whether it still has somewhere to go.
-  std::shared_ptr<AsyncServerImpl> server;
-  union {
-    struct {
-      tcp_pcb *pcb;
-      int8_t err;
-    } connected;
-    struct {
-      int8_t err;
-    } error;
-    struct {
-      tcp_pcb *pcb;
-      uint16_t len;
-      uint32_t time;
-    } sent;
-    struct {
-      tcp_pcb *pcb;
-      pbuf *pb;
-      int8_t err;
-    } recv;
-    struct {
-      tcp_pcb *pcb;
-      int8_t err;
-    } fin;
-    struct {
-      tcp_pcb *pcb;
-    } poll;
-    struct {
-      uint32_t epoch;  // the listening session this connection was accepted on
-    } accept;
-  };
-
-  inline lwip_tcp_event_packet_t(lwip_tcp_event_t _event, std::shared_ptr<AsyncClientImpl> _impl) : next(nullptr), event(_event), impl(std::move(_impl)){};
-};
 
 // Detail class for interacting with AsyncClient internals, but without exposing the API
 class AsyncTCP_detail {
@@ -240,268 +72,15 @@ public:
   static void __attribute__((visibility("internal"))) handle_async_event(lwip_tcp_event_packet_t *event);
 
   // LwIP TCP event callbacks that (will) require privileged access
-  static int8_t __attribute__((visibility("internal"))) tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb, int8_t err);
-  static int8_t __attribute__((visibility("internal"))) tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len);
-  static void __attribute__((visibility("internal"))) tcp_error(void *arg, int8_t err);
-  static int8_t __attribute__((visibility("internal"))) tcp_poll(void *arg, struct tcp_pcb *pcb);
-  static int8_t __attribute__((visibility("internal"))) tcp_accept(void *arg, tcp_pcb *pcb, int8_t err);
+  static err_t __attribute__((visibility("internal"))) tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb, err_t err);
+  static err_t __attribute__((visibility("internal"))) tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len);
+  static void __attribute__((visibility("internal"))) tcp_error(void *arg, err_t err);
+  static err_t __attribute__((visibility("internal"))) tcp_poll(void *arg, struct tcp_pcb *pcb);
+  static err_t __attribute__((visibility("internal"))) tcp_accept(void *arg, tcp_pcb *pcb, err_t err);
   static void __attribute__((visibility("internal"))) tcp_dns_found(const char *name, const ip_addr_t *ipaddr, void *arg);
 };
 
-namespace {
-// Global queue mutex
-static SemaphoreHandle_t _async_queue_mutex = nullptr;
-
-// Created by _start_async_task(), which every path that can queue an event passes first.
-// Unsynchronized, as _start_async_task() always has been.
-static bool _init_queue_mutex() {
-  if (!_async_queue_mutex) {
-    _async_queue_mutex = xSemaphoreCreateMutex();
-    if (!_async_queue_mutex) {
-      async_tcp_log_e("Failed to create the queue mutex");
-    }
-  }
-  return _async_queue_mutex != nullptr;
-}
-
-// Guard class for the global queue
-class queue_mutex_guard {
-  bool holds_mutex;
-
-public:
-  // For paths that can only run once _start_async_task() has succeeded.
-  inline queue_mutex_guard() : holds_mutex(xSemaphoreTake(_async_queue_mutex, portMAX_DELAY)){};
-  // For paths that can run before it ever has: takes nothing if the mutex was never created,
-  // in which case nothing can have been queued and no task is reading.
-  enum if_created_t {
-    if_created
-  };
-  inline explicit queue_mutex_guard(if_created_t) : holds_mutex(_async_queue_mutex && xSemaphoreTake(_async_queue_mutex, portMAX_DELAY)){};
-  inline ~queue_mutex_guard() {
-    if (holds_mutex) {
-      xSemaphoreGive(_async_queue_mutex);
-    }
-  };
-  inline explicit operator bool() const {
-    return holds_mutex;
-  };
-};
-}  // anonymous namespace
-
 static SimpleIntrusiveList<lwip_tcp_event_packet_t> _async_queue;
-static TaskHandle_t _async_service_task_handle = NULL;
-
-/*
-  Client implementation, held by shared_ptr.
-
-  The AsyncClient facade is created and destroyed by the application, but LwIP and the
-  event queue both hold pointers that outlive it.  Putting the state here and sharing
-  ownership of it means neither has to care: the facade and each queued event own the
-  implementation, and it lives until the last of them lets go.
-
-  Because the callbacks live here rather than on the facade, they stay in scope while
-  being called, ensuring that any captures remain alive until the callback completes,
-  even if the AsyncClient object is destroyed.
-
-  The context passed to LwIP callbacks are deliberately not owners -- instead this class
-  owns them and ensures that all are released before destruction.
-
-  _facade is nulled when the application's object is destroyed.  Callback dispatch is
-  always gated on it, so a detached implementation runs no user code and any leftover
-  events simply drain.
-*/
-class AsyncClientImpl : public std::enable_shared_from_this<AsyncClientImpl> {
-public:
-  explicit AsyncClientImpl(AsyncClient *facade);
-  ~AsyncClientImpl();
-
-  AsyncClientImpl(const AsyncClientImpl &) = delete;
-  AsyncClientImpl &operator=(const AsyncClientImpl &) = delete;
-
-  /*
-    Members held under LwIP context
-  */
-  tcp_pcb *_pcb;
-  uint16_t _connect_port;
-  std::weak_ptr<AsyncClientImpl> *_dns_token;  // non-owning pointer to the most recent DNS lookup token
-  bool _dispose_owed;                          // a terminal notification is owed to the application
-
-  /*
-    Not synchronized.  The handlers are installed by the application before it connects
-    and read by the async task when it dispatches; the rest is connection state that the
-    async task owns in practice, touched from the calling task only through calls the
-    application is expected not to make from two tasks at once against one client.
-  */
-  AsyncClient *_facade;  // nulled once the application's object is destroyed
-
-  AcConnectHandler _connect_cb;
-  void *_connect_cb_arg;
-  AcConnectHandler _discard_cb;
-  void *_discard_cb_arg;
-  AcAckHandler _sent_cb;
-  void *_sent_cb_arg;
-  AcErrorHandler _error_cb;
-  void *_error_cb_arg;
-  AcDataHandler _recv_cb;
-  void *_recv_cb_arg;
-  AcPacketHandler _pb_cb;
-  void *_pb_cb_arg;
-  AcTimeoutHandler _timeout_cb;
-  void *_timeout_cb_arg;
-  AcConnectHandler _poll_cb;
-  void *_poll_cb_arg;
-
-  bool _ack_pcb;
-  uint32_t _tx_last_packet;
-  uint32_t _rx_ack_len;
-  uint32_t _rx_last_packet;
-  uint32_t _rx_timeout;
-  uint32_t _ack_since;  // ack timer; 0 = idle
-  uint32_t _ack_timeout;
-  uint32_t _in_callback_ack_len;  // bytes handed to onData but not yet acked
-
-  ASYNCTCP_ALWAYS_INLINE bool connect(ip_addr_t addr, uint16_t port);
-  ASYNCTCP_ALWAYS_INLINE bool connect(const char *host, uint16_t port);
-#ifdef ARDUINO
-  ASYNCTCP_ALWAYS_INLINE bool connect(const IPAddress &ip, uint16_t port);
-#if LWIP_IPV6 && ESP_IDF_VERSION_MAJOR < 5
-  ASYNCTCP_ALWAYS_INLINE bool connect(const IPv6Address &ip, uint16_t port);
-#endif
-#endif
-  ASYNCTCP_ALWAYS_INLINE void close();
-  ASYNCTCP_ALWAYS_INLINE int8_t abort();
-  ASYNCTCP_ALWAYS_INLINE bool free();
-
-  ASYNCTCP_ALWAYS_INLINE bool canSend() const;
-  ASYNCTCP_ALWAYS_INLINE size_t space() const;
-  ASYNCTCP_ALWAYS_INLINE size_t add(const char *data, size_t size, uint8_t apiflags);
-  ASYNCTCP_ALWAYS_INLINE bool send();
-  ASYNCTCP_ALWAYS_INLINE size_t write(const char *data, size_t size, uint8_t apiflags);
-
-  ASYNCTCP_ALWAYS_INLINE uint8_t state() const;
-  ASYNCTCP_ALWAYS_INLINE bool connecting() const;
-  ASYNCTCP_ALWAYS_INLINE bool connected() const;
-  ASYNCTCP_ALWAYS_INLINE bool disconnecting() const;
-  ASYNCTCP_ALWAYS_INLINE bool disconnected() const;
-  ASYNCTCP_ALWAYS_INLINE bool freeable() const;
-
-  ASYNCTCP_ALWAYS_INLINE uint16_t getMss() const;
-  ASYNCTCP_ALWAYS_INLINE uint32_t getRxTimeout() const;
-  ASYNCTCP_ALWAYS_INLINE void setRxTimeout(uint32_t timeout);
-  ASYNCTCP_ALWAYS_INLINE uint32_t getAckTimeout() const;
-  ASYNCTCP_ALWAYS_INLINE void setAckTimeout(uint32_t timeout);
-  ASYNCTCP_ALWAYS_INLINE void setNoDelay(bool nodelay) const;
-  ASYNCTCP_ALWAYS_INLINE bool getNoDelay();
-  ASYNCTCP_ALWAYS_INLINE void setKeepAlive(uint32_t ms, uint8_t cnt);
-
-  ASYNCTCP_ALWAYS_INLINE uint32_t getRemoteAddress() const;
-  ASYNCTCP_ALWAYS_INLINE uint16_t getRemotePort() const;
-  ASYNCTCP_ALWAYS_INLINE uint32_t getLocalAddress() const;
-  ASYNCTCP_ALWAYS_INLINE uint16_t getLocalPort() const;
-  ASYNCTCP_ALWAYS_INLINE ip4_addr_t getRemoteAddress4() const;
-  ASYNCTCP_ALWAYS_INLINE ip4_addr_t getLocalAddress4() const;
-#if LWIP_IPV6
-  ASYNCTCP_ALWAYS_INLINE ip6_addr_t getRemoteAddress6() const;
-  ASYNCTCP_ALWAYS_INLINE ip6_addr_t getLocalAddress6() const;
-#ifdef ARDUINO
-#if ESP_IDF_VERSION_MAJOR < 5
-  ASYNCTCP_ALWAYS_INLINE IPv6Address remoteIP6() const;
-  ASYNCTCP_ALWAYS_INLINE IPv6Address localIP6() const;
-#else
-  ASYNCTCP_ALWAYS_INLINE IPAddress remoteIP6() const;
-  ASYNCTCP_ALWAYS_INLINE IPAddress localIP6() const;
-#endif
-#endif
-#endif
-#ifdef ARDUINO
-  ASYNCTCP_ALWAYS_INLINE IPAddress remoteIP() const;
-  ASYNCTCP_ALWAYS_INLINE IPAddress localIP() const;
-#endif
-
-  ASYNCTCP_ALWAYS_INLINE void ackPacket(struct pbuf *pb);
-  ASYNCTCP_ALWAYS_INLINE size_t ack(size_t len);
-  ASYNCTCP_ALWAYS_INLINE void ackLater();
-  ASYNCTCP_ALWAYS_INLINE const char *stateToString() const;
-
-  void _adopt(tcp_pcb *pcb);
-  int8_t _connected(tcp_pcb *pcb, int8_t err);
-  void _error(int8_t err);
-  void _report_error(int8_t err);
-  int8_t _poll(tcp_pcb *pcb);
-  int8_t _sent(tcp_pcb *pcb, uint16_t len, uint32_t time);
-  int8_t _fin(tcp_pcb *pcb, int8_t err);
-  int8_t _recv(tcp_pcb *pcb, pbuf *pb, int8_t err);
-
-  // Add and send internal implementations; must be called in LwIP context
-  // These are called out to share code with write(), but allow the whole
-  // sequence to go in a single LwIP lock transaction.
-  size_t _add_locked(const char *data, size_t size, uint8_t apiflags);
-  err_t _send_locked();
-};
-
-/*
-  Server implementation class
-
-  This has the same basic pattern as AsyncClient: an underlying shared_ptr allows the
-  event dispatcher to hold the implementation in scope if it is destroyed by the application
-  while a connection is being constructed.
-
-  _facade is the orphan indicator.  ~AsyncServer() clears it, and a queued connection that
-  finds it null is dropped as though it never arrived.  A connection accepted before end()
-  is dropped too, on the epoch rather than on _pcb - see below.  Both are checked when the
-  connection is dequeued; one already dequeued is delivered, as a client's event is after
-  close().
-
-  One consequence of outliving the facade: the last reference can be dropped by a purge on
-  the LwIP thread, so this object's destructor - and with it the application's onClient
-  std::function - can run there.  That is the same exposure AsyncClientImpl's callbacks
-  have, and the same caution applies: nothing captured by a handler may re-enter the
-  library from its own destructor.
-*/
-class AsyncServerImpl : public std::enable_shared_from_this<AsyncServerImpl> {
-public:
-  AsyncServerImpl(AsyncServer *facade, ip_addr_t addr, uint16_t port)
-    : _pcb(nullptr), _epoch(0), _facade(facade), _addr(addr), _port(port), _noDelay(false), _connect_cb(nullptr), _connect_cb_arg(nullptr) {}
-  ~AsyncServerImpl() {
-    // end() here would be wrong for the same reason ~AsyncClientImpl does not close: the
-    // last reference can be dropped by a purge on the LwIP thread, and end() is a
-    // transaction, which from there would wait for itself.  Every path that releases the
-    // implementation has already stopped it listening.
-    ASYNCTCP_ASSERT(!_pcb);
-  }
-
-  AsyncServerImpl(const AsyncServerImpl &) = delete;
-  AsyncServerImpl &operator=(const AsyncServerImpl &) = delete;
-
-  // Written only inside the LwIP context; null once we have stopped listening.
-  tcp_pcb *_pcb;
-
-  /*
-    Which listening session we are on.  Bumped in LwIP context in end() to ensure any pending
-    connections do not get mishandled if a client should call end() then begin() before LwIP
-    can dispatch them.  Written under both the LwIP lock and the queue mutex, so tcp_accept()
-    and the dequeue can each read it under the one they hold.
-  */
-  uint32_t _epoch;
-
-  // Cleared by ~AsyncServer() under the queue mutex, and read under it at dequeue.
-  AsyncServer *_facade;
-
-  // Not synchronized: set up before begin() and read afterwards.
-  ip_addr_t _addr;
-  uint16_t _port;
-  bool _noDelay;
-  AcConnectHandler _connect_cb;
-  void *_connect_cb_arg;
-
-  ASYNCTCP_ALWAYS_INLINE void onClient(AcConnectHandler cb, void *arg);
-  ASYNCTCP_ALWAYS_INLINE void begin();
-  ASYNCTCP_ALWAYS_INLINE void end();
-  ASYNCTCP_ALWAYS_INLINE void setNoDelay(bool nodelay);
-  ASYNCTCP_ALWAYS_INLINE bool getNoDelay() const;
-  ASYNCTCP_ALWAYS_INLINE uint8_t status() const;
-  int8_t _accepted(AsyncClient *client);
-};
 
 static uint32_t _xor_shift_state = 31;  // any nonzero seed will do
 static uint32_t _xor_shift_next() {
@@ -523,14 +102,14 @@ static inline void _send_async_event(lwip_tcp_event_packet_t *e) {
   ASYNCTCP_ASSERT(e != nullptr);
   ASYNCTCP_ASSERT(e->impl != nullptr);
   _async_queue.push_back(e);
-  xTaskNotifyGive(_async_service_task_handle);
+  async_task_wake();
 }
 
 static inline void _prepend_async_event(lwip_tcp_event_packet_t *e) {
   ASYNCTCP_ASSERT(e != nullptr);
   ASYNCTCP_ASSERT(e->impl != nullptr);
   _async_queue.push_front(e);
-  xTaskNotifyGive(_async_service_task_handle);
+  async_task_wake();
 }
 
 static inline lwip_tcp_event_packet_t *_get_async_event() {
@@ -540,7 +119,7 @@ static inline lwip_tcp_event_packet_t *_get_async_event() {
   lwip_tcp_event_packet_t *discarded = nullptr;
 
   {
-    queue_mutex_guard guard;
+    queue_guard guard;
     while (1) {
       lwip_tcp_event_packet_t *e = _async_queue.pop_front();
 
@@ -611,10 +190,30 @@ static inline lwip_tcp_event_packet_t *_get_async_event() {
   return result;
 }
 
+ASYNCTCP_ALWAYS_INLINE bool async_service_event() {
+  lwip_tcp_event_packet_t *packet = _get_async_event();
+  if (!packet) {
+    return false;
+  }
+  async_tcp_log_elapsed("handle_async_event", AsyncTCP_detail::handle_async_event(packet));
+  return true;
+}
+
+#if CONFIG_ASYNC_TCP_MANUAL_SERVICE
+void AsyncTCP_service() {
+  // Peeks without the lock, so an idle call costs next to nothing.  Nothing is queued until
+  // async_task_start() has created the lock, and an event missed here waits for the next call.
+  if (!_async_queue.begin()) {
+    return;
+  }
+  for (unsigned n = CONFIG_ASYNC_TCP_SERVICE_BATCH; n && async_service_event(); --n) {}
+}
+#endif
+
 static size_t _remove_events_for_client(AsyncClientImpl *client, lwip_tcp_event_packet_t *terminal_event = nullptr) {
   lwip_tcp_event_packet_t *removed_event_chain;
   {
-    queue_mutex_guard guard(queue_mutex_guard::if_created);
+    queue_guard guard(queue_guard::if_created);
     if (!guard) {
       // Never started, so nothing can have been queued.  A terminal event comes from an
       // LwIP callback, and a bound pcb implies a started task.
@@ -680,75 +279,6 @@ void AsyncTCP_detail::handle_async_event(lwip_tcp_event_packet_t *e) {
   _free_event(e);
 }
 
-static void _async_service_task(void *pvParameters) {
-  async_tcp_log_d("Task 'async_tcp' started on core %d", static_cast<int>(xPortGetCoreID()));
-#if CONFIG_ASYNC_TCP_USE_WDT
-  if (esp_task_wdt_add(NULL) != ESP_OK) {
-    async_tcp_log_w("Failed to add async task to WDT");
-  }
-#endif
-  for (;;) {
-    while (auto packet = _get_async_event()) {
-      async_tcp_log_elapsed("handle_async_event", AsyncTCP_detail::handle_async_event(packet));
-#if CONFIG_ASYNC_TCP_USE_WDT
-      esp_task_wdt_reset();
-#endif
-    }
-    // queue is empty
-    // DEBUG_PRINTF("Async task waiting 0x%08",(intptr_t)_async_queue_head);
-    ulTaskNotifyTake(pdTRUE, ASYNC_TCP_MAX_TASK_SLEEP);
-    // DEBUG_PRINTF("Async task woke = %d 0x%08x",q, (intptr_t)_async_queue_head);
-#if CONFIG_ASYNC_TCP_USE_WDT
-    esp_task_wdt_reset();
-#endif
-  }
-#if CONFIG_ASYNC_TCP_USE_WDT
-  esp_task_wdt_delete(NULL);
-#endif
-  vTaskDelete(NULL);
-  _async_service_task_handle = NULL;
-}
-
-/*
-static void _stop_async_task(){
-    if(_async_service_task_handle){
-        vTaskDelete(_async_service_task_handle);
-        _async_service_task_handle = NULL;
-    }
-}
-*/
-
-static bool customTaskCreateUniversal(
-  TaskFunction_t pxTaskCode, const char *const pcName, const uint32_t usStackDepth, void *const pvParameters, UBaseType_t uxPriority,
-  TaskHandle_t *const pxCreatedTask, const BaseType_t xCoreID
-) {
-#ifndef CONFIG_FREERTOS_UNICORE
-  if (xCoreID >= 0 && xCoreID < 2) {
-    return xTaskCreatePinnedToCore(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxCreatedTask, xCoreID);
-  } else {
-#endif
-    return xTaskCreate(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxCreatedTask);
-#ifndef CONFIG_FREERTOS_UNICORE
-  }
-#endif
-}
-
-static bool _start_async_task() {
-  if (!_init_queue_mutex()) {
-    return false;
-  }
-
-  if (!_async_service_task_handle) {
-    customTaskCreateUniversal(
-      _async_service_task, "async_tcp", CONFIG_ASYNC_TCP_STACK_SIZE, NULL, CONFIG_ASYNC_TCP_PRIORITY, &_async_service_task_handle, CONFIG_ASYNC_TCP_RUNNING_CORE
-    );
-    if (!_async_service_task_handle) {
-      return false;
-    }
-  }
-  return true;
-}
-
 /*
  * LwIP Callbacks
  * */
@@ -771,6 +301,11 @@ static void _reset_tcp_callbacks(tcp_pcb *pcb, AsyncClientImpl *client) {
   tcp_recv(pcb, NULL);
   tcp_err(pcb, NULL);
   tcp_poll(pcb, NULL, 0);
+#if CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS
+  // Every path that lets go of a pcb passes here; give back its server's slot, if it has one.
+  // LwIP gives it back itself on an abort, but not on a close until the connection is gone.
+  tcp_backlog_accepted(pcb);
+#endif
   if (client) {
     _remove_events_for_client(client);
   }
@@ -778,13 +313,14 @@ static void _reset_tcp_callbacks(tcp_pcb *pcb, AsyncClientImpl *client) {
 
 //  Stand down any outstanding name lookup.  Run in LwIP context to ensure atomicity with the tcp_dns_found() callback.
 static void _abandon_resolve(AsyncClientImpl *client) {
-  if (client) {
+  if (client && client->_dns_token) {
+    client->_dns_token->client = nullptr;
     client->_dns_token = nullptr;
   }
 }
 
 // Callback when a connection is established.  pcb is already bound to the client.
-static int8_t _tcp_connected(void *arg, tcp_pcb *pcb, int8_t err) {
+static err_t _tcp_connected(void *arg, tcp_pcb *pcb, err_t err) {
   // ets_printf("+C: 0x%08x\n", pcb);
   AsyncClientImpl *client = reinterpret_cast<AsyncClientImpl *>(arg);
   lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_CONNECTED, client->shared_from_this()};
@@ -795,12 +331,12 @@ static int8_t _tcp_connected(void *arg, tcp_pcb *pcb, int8_t err) {
   e->connected.pcb = pcb;
   e->connected.err = err;
   client->_rx_last_packet = millis();
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
   return ERR_OK;
 }
 
-int8_t AsyncTCP_detail::tcp_poll(void *arg, struct tcp_pcb *pcb) {
+err_t AsyncTCP_detail::tcp_poll(void *arg, struct tcp_pcb *pcb) {
   if (pcb->state < ESTABLISHED) {
     // Still connecting; LwIP handles the SYN timeout itself
     return ERR_OK;
@@ -808,7 +344,7 @@ int8_t AsyncTCP_detail::tcp_poll(void *arg, struct tcp_pcb *pcb) {
 
   // throttle polling events queueing when event queue is getting filled up, let it handle _onack's
   {
-    queue_mutex_guard guard;
+    queue_guard guard;
     // async_tcp_log_d("qs:%u", _async_queue.size());
     if (_async_queue.size() > (_xor_shift_next() % CONFIG_ASYNC_TCP_QUEUE_SIZE / 2 + CONFIG_ASYNC_TCP_QUEUE_SIZE / 4)) {
       async_tcp_log_d("throttling");
@@ -825,12 +361,12 @@ int8_t AsyncTCP_detail::tcp_poll(void *arg, struct tcp_pcb *pcb) {
   }
   e->poll.pcb = pcb;
 
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
   return ERR_OK;
 }
 
-int8_t AsyncTCP_detail::tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb, int8_t err) {
+err_t AsyncTCP_detail::tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb, err_t err) {
   AsyncClientImpl *client = reinterpret_cast<AsyncClientImpl *>(arg);
   lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_RECV, client->shared_from_this()};
   if (!e) {
@@ -850,12 +386,12 @@ int8_t AsyncTCP_detail::tcp_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *pb
     e->fin.err = err;
   }
 
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
   return ERR_OK;
 }
 
-int8_t AsyncTCP_detail::tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len) {
+err_t AsyncTCP_detail::tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len) {
   // ets_printf("+S: 0x%08x\n", pcb);
   AsyncClientImpl *client = reinterpret_cast<AsyncClientImpl *>(arg);
   lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_SENT, client->shared_from_this()};
@@ -874,12 +410,12 @@ int8_t AsyncTCP_detail::tcp_sent(void *arg, struct tcp_pcb *pcb, uint16_t len) {
   }
   client->_rx_last_packet = now;
 
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
   return ERR_OK;
 }
 
-void AsyncTCP_detail::tcp_error(void *arg, int8_t err) {
+void AsyncTCP_detail::tcp_error(void *arg, err_t err) {
   // ets_printf("+E: 0x%08x\n", arg);
   AsyncClientImpl *client = reinterpret_cast<AsyncClientImpl *>(arg);
   if ((client == nullptr) || (client->_pcb == nullptr)) {
@@ -910,16 +446,10 @@ void AsyncTCP_detail::tcp_dns_found(const char *name, const ip_addr_t *ipaddr, v
   // ets_printf("+DNS: name=%s ipaddr=0x%08x arg=%x\n", name, ipaddr, arg);
   // 'name' points into LwIP's DNS table, which the next lookup recycles; don't keep it.
   (void)name;
-  // Adopt ownership of the callback state from the argument passed by LwIP.
-  std::unique_ptr<std::weak_ptr<AsyncClientImpl>> callback_state(reinterpret_cast<std::weak_ptr<AsyncClientImpl> *>(arg));
-  // Validate that our client still exists.
-  auto client = callback_state->lock();
+  // Adopt ownership of the lookup from the argument passed by LwIP.
+  std::unique_ptr<dns_lookup> lookup(reinterpret_cast<dns_lookup *>(arg));
+  AsyncClientImpl *client = lookup->client;
   if (!client) {
-    return;  // the implementation was destroyed while the lookup was in flight
-  }
-
-  // Validate that we're the most recent DNS lookup for this client.
-  if (client->_dns_token != callback_state.get()) {
     return;  // close(), abort() or a newer lookup superseded this query
   }
   const uint16_t port = client->_connect_port;
@@ -934,19 +464,19 @@ void AsyncTCP_detail::tcp_dns_found(const char *name, const ip_addr_t *ipaddr, v
   const bool resolved = (ipaddr != nullptr) && !ip_addr_isany_val(*ipaddr);
 
   // Start the connection right away; we're already in LwIP context
-  if (resolved && _tcp_connect_in_context(client.get(), ipaddr, port) == ERR_OK) {
+  if (resolved && _tcp_connect_in_context(client, ipaddr, port) == ERR_OK) {
     return;
   }
 
   // The original DNS-based connect() reported "success" to the caller, so we must notify
   // them of the failure.  Queue an error event packet.
-  lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_ERROR, client};
+  lwip_tcp_event_packet_t *e = new (std::nothrow) lwip_tcp_event_packet_t{LWIP_TCP_ERROR, client->shared_from_this()};
   if (!e) {
     async_tcp_log_e("Failed to allocate event packet");
     return;
   }
   e->error.err = resolved ? ERR_CONN : -55;
-  queue_mutex_guard guard;
+  queue_guard guard;
   _send_async_event(e);
 }
 
@@ -954,7 +484,7 @@ void AsyncTCP_detail::tcp_dns_found(const char *name, const ip_addr_t *ipaddr, v
  * TCP/IP API Calls
  * */
 
-static esp_err_t _tcp_recved(AsyncClientImpl *client, size_t len) {
+static err_t _tcp_recved(AsyncClientImpl *client, size_t len) {
   if (!client->_pcb) {
     return ERR_CONN;
   }
@@ -981,7 +511,7 @@ static err_t _tcp_connect_in_context(AsyncClientImpl *client, const ip_addr_t *a
   // Take ownership of the pcb
   client->_adopt(pcb);
 
-  err_t err = tcp_connect(pcb, addr, port, (tcp_connected_fn)&_tcp_connected);
+  err_t err = tcp_connect(pcb, addr, port, &_tcp_connected);
   if (err != ERR_OK) {
     // Failure - clean up
     _reset_tcp_callbacks(pcb, nullptr);
@@ -1016,18 +546,21 @@ AsyncClientImpl::~AsyncClientImpl() {
   ASYNCTCP_ASSERT(!_pcb);
 }
 
-AsyncClient::AsyncClient(tcp_pcb *pcb) : _impl(std::make_shared<AsyncClientImpl>(this)) {
+AsyncClient::AsyncClient(tcp_pcb *pcb) : _impl(make_shared_nothrow<AsyncClientImpl>(this)) {
   if (pcb) {
     // The pcb's callbacks queue events, so the task must be there to take them.
-    if (_start_async_task()) {
-      _impl->_adopt(pcb);
-    } else {
-      // The pcb is ours, and nothing could deliver its events.  Close rather than abort:
-      // in an accept callback, only the callback's return value can report ERR_ABRT.
+    if (!_impl) {
+      async_tcp_log_e("failed to allocate client");
+    } else if (!async_task_start()) {
       async_tcp_log_e("failed to start task");
-      if (tcp_close(pcb) != ERR_OK) {
-        async_tcp_log_e("failed to close pcb");
-      }
+    } else {
+      _impl->_adopt(pcb);
+      return;
+    }
+    // The pcb is ours, and nothing could deliver its events.  Close rather than abort:
+    // in an accept callback, only the callback's return value can report ERR_ABRT.
+    if (tcp_close(pcb) != ERR_OK) {
+      async_tcp_log_e("failed to close pcb");
     }
   }
 }
@@ -1037,13 +570,19 @@ AsyncClient::AsyncClient(std::shared_ptr<AsyncClientImpl> impl) : _impl(std::mov
 }
 
 AsyncClient::~AsyncClient() {
+  // Given up first, so the onDisconnect the close below runs cannot connect again: nothing
+  // could report that connection.
+  std::shared_ptr<AsyncClientImpl> impl = std::move(_impl);
+  if (!impl) {
+    return;
+  }
   // Unconditional, because whether there is anything to close is not knowable from here -
   // _pcb and the lookup token are both written by the LwIP thread, and a name lookup can
   // still turn into a bound pcb after we have looked.
-  _impl->close();
+  impl->close();
   // Detach: queued events and LwIP callbacks may still reach the implementation, but
   // must not run user code against a facade that no longer exists.
-  _impl->_facade = nullptr;
+  impl->_facade = nullptr;
 }
 
 /*
@@ -1078,7 +617,7 @@ bool AsyncClientImpl::connect(ip_addr_t addr, uint16_t port) {
     async_tcp_log_d("previous connection not yet reported");
     return false;
   }
-  if (!_start_async_task()) {
+  if (!async_task_start()) {
     async_tcp_log_e("failed to start task");
     return false;
   }
@@ -1101,29 +640,13 @@ bool AsyncClientImpl::connect(ip_addr_t addr, uint16_t port) {
 }
 #ifdef ARDUINO
 bool AsyncClientImpl::connect(const IPAddress &ip, uint16_t port) {
-  ip_addr_t addr;
-#if ESP_IDF_VERSION_MAJOR < 5
-#if LWIP_IPV4 && LWIP_IPV6
-  // if both IPv4 and IPv6 are enabled, ip_addr_t has a union field and the address type
-  addr.u_addr.ip4.addr = ip;
-  addr.type = IPADDR_TYPE_V4;
-#else
-  addr.addr = ip;
-#endif
-#else
-  ip.to_ip_addr_t(&addr);
-#endif
-
-  return connect(addr, port);
+  return connect(to_ip_addr(ip), port);
 }
 #endif
 
-#if LWIP_IPV6 && ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 bool AsyncClientImpl::connect(const IPv6Address &ip, uint16_t port) {
-  auto ipaddr = static_cast<const uint32_t *>(ip);
-  ip_addr_t addr = IPADDR6_INIT(ipaddr[0], ipaddr[1], ipaddr[2], ipaddr[3]);
-
-  return connect(addr, port);
+  return connect(to_ip_addr(ip), port);
 }
 #endif
 
@@ -1144,7 +667,7 @@ bool AsyncClientImpl::connect(const char *host, uint16_t port) {
     return false;
   }
 
-  if (!_start_async_task()) {
+  if (!async_task_start()) {
     async_tcp_log_e("failed to start task");
     return false;
   }
@@ -1156,22 +679,22 @@ bool AsyncClientImpl::connect(const char *host, uint16_t port) {
   // it's not really wedged, LwIP guarantees a return, but the timeouts might be longer
   // than a client might expect.
   // To avoid this leak, we allocate a unique "lookup context" for each request, and
-  // validate it when the request completes.  Ownership of the context lives in the
+  // disown it if the request is superseded.  Ownership of the context lives in the
   // LwIP DNS callback once triggered.
-  std::unique_ptr<std::weak_ptr<AsyncClientImpl>> callback_state(new (std::nothrow) std::weak_ptr<AsyncClientImpl>(shared_from_this()));
+  std::unique_ptr<dns_lookup> callback_state(new (std::nothrow) dns_lookup{this});
   if (!callback_state) {
     async_tcp_log_e("Failed to allocate the lookup context");
     return false;
   }
 
   // Start the lookup and publish its token as one transaction.  LwIP answers on its own
-  // thread, so a token published after dns_gethostbyname() returns can arrive too late: the
-  // callback finds no token, concludes it has been superseded, and drops an answer the caller
-  // is still waiting for - leaving connect() having reported success that never resolves.
-  std::weak_ptr<AsyncClientImpl> *token = callback_state.get();
+  // thread, so a token published after dns_gethostbyname() returns could point at a lookup
+  // the answer has already freed.
+  dns_lookup *token = callback_state.get();
   const err_t err = with_tcp_core_lock([&]() -> err_t {
-    // Supersedes any lookup already outstanding; that one will find the token moved on.
+    // Supersedes any lookup already outstanding; that one will find itself disowned.
     if (_dns_token) {
+      _dns_token->client = nullptr;
       // The displaced lookup will never report, so its obligation dies with it rather than
       // passing to this attempt - which may answer from cache and never arm one of its own,
       // and would then refuse itself on a notice nobody can ever deliver.
@@ -1207,18 +730,7 @@ bool AsyncClientImpl::connect(const char *host, uint16_t port) {
       return false;
     }
     // We can delegate to the direct connection function here.
-#if ESP_IDF_VERSION_MAJOR < 5
-#if LWIP_IPV6
-    if (addr.type == IPADDR_TYPE_V6) {
-      return connect(IPv6Address(addr.u_addr.ip6.addr), port);
-    }
-    return connect(IPAddress(addr.u_addr.ip4.addr), port);
-#else
-    return connect(IPAddress(addr.addr), port);
-#endif
-#else
     return connect(addr, port);
-#endif
   }
   async_tcp_log_d("error: %d", err);
   return false;
@@ -1658,7 +1170,7 @@ ip6_addr_t AsyncClientImpl::getLocalAddress6() const {
   }
 }
 #ifdef ARDUINO
-#if ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 IPv6Address AsyncClientImpl::remoteIP6() const {
   return IPv6Address(getRemoteAddress6().addr);
 }
@@ -1668,21 +1180,11 @@ IPv6Address AsyncClientImpl::localIP6() const {
 }
 #else
 IPAddress AsyncClientImpl::remoteIP6() const {
-  if (!_pcb) {
-    return IPAddress(IPType::IPv6);
-  }
-  IPAddress ip;
-  ip.from_ip_addr_t(&(_pcb->remote_ip));
-  return ip;
+  return to_IPAddress(_pcb ? _pcb->remote_ip : *IP6_ADDR_ANY);
 }
 
 IPAddress AsyncClientImpl::localIP6() const {
-  if (!_pcb) {
-    return IPAddress(IPType::IPv6);
-  }
-  IPAddress ip;
-  ip.from_ip_addr_t(&(_pcb->local_ip));
-  return ip;
+  return to_IPAddress(_pcb ? _pcb->local_ip : *IP6_ADDR_ANY);
 }
 #endif
 #endif
@@ -1742,29 +1244,11 @@ ip4_addr_t AsyncClientImpl::getLocalAddress4() const {
 
 #ifdef ARDUINO
 IPAddress AsyncClientImpl::remoteIP() const {
-#if ESP_IDF_VERSION_MAJOR < 5
-  return IPAddress(getRemoteAddress());
-#else
-  if (!_pcb) {
-    return IPAddress();
-  }
-  IPAddress ip;
-  ip.from_ip_addr_t(&(_pcb->remote_ip));
-  return ip;
-#endif
+  return _pcb ? to_IPAddress(_pcb->remote_ip) : IPAddress();
 }
 
 IPAddress AsyncClientImpl::localIP() const {
-#if ESP_IDF_VERSION_MAJOR < 5
-  return IPAddress(getLocalAddress());
-#else
-  if (!_pcb) {
-    return IPAddress();
-  }
-  IPAddress ip;
-  ip.from_ip_addr_t(&(_pcb->local_ip));
-  return ip;
-#endif
+  return _pcb ? to_IPAddress(_pcb->local_ip) : IPAddress();
 }
 #endif
 
@@ -1861,35 +1345,40 @@ const char *AsyncClientImpl::stateToString() const {
 /*
  * AsyncClient - the application-facing facade.
  *
- * Every method below forwards to the reference-counted implementation.  _impl is never
- * null for a live AsyncClient: it is created in the constructor and only released in
- * the destructor.
+ * Every method below forwards to the reference-counted implementation.  _impl is null only
+ * if it could not be allocated.  Such a client can never connect, so only the methods used
+ * before connecting, and to clean up, check for it.
  */
 
 bool AsyncClient::connect(ip_addr_t addr, uint16_t port) {
-  return _impl->connect(addr, port);
+  return _impl && _impl->connect(addr, port);
 }
 
 bool AsyncClient::connect(const char *host, uint16_t port) {
-  return _impl->connect(host, port);
+  return _impl && _impl->connect(host, port);
 }
 
 #ifdef ARDUINO
 bool AsyncClient::connect(const IPAddress &ip, uint16_t port) {
-  return _impl->connect(ip, port);
+  return _impl && _impl->connect(ip, port);
 }
-#if LWIP_IPV6 && ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 bool AsyncClient::connect(const IPv6Address &ip, uint16_t port) {
-  return _impl->connect(ip, port);
+  return _impl && _impl->connect(ip, port);
 }
 #endif
 #endif
 
 void AsyncClient::close() {
-  _impl->close();
+  if (_impl) {
+    _impl->close();
+  }
 }
 
 int8_t AsyncClient::abort() {
+  if (!_impl) {
+    return ERR_CONN;
+  }
   return _impl->abort();
 }
 
@@ -2006,7 +1495,7 @@ ip6_addr_t AsyncClient::getLocalAddress6() const {
   return _impl->getLocalAddress6();
 }
 #ifdef ARDUINO
-#if ESP_IDF_VERSION_MAJOR < 5
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 IPv6Address AsyncClient::remoteIP6() const {
   return _impl->remoteIP6();
 }
@@ -2061,74 +1550,74 @@ tcp_pcb *AsyncClient::pcb() {
 }
 
 void AsyncClient::onConnect(AcConnectHandler cb, void *arg) {
-  _impl->_connect_cb = cb;
-  _impl->_connect_cb_arg = arg;
+  if (_impl) {
+    _impl->_connect_cb = cb;
+    _impl->_connect_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onDisconnect(AcConnectHandler cb, void *arg) {
-  _impl->_discard_cb = cb;
-  _impl->_discard_cb_arg = arg;
+  if (_impl) {
+    _impl->_discard_cb = cb;
+    _impl->_discard_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onAck(AcAckHandler cb, void *arg) {
-  _impl->_sent_cb = cb;
-  _impl->_sent_cb_arg = arg;
+  if (_impl) {
+    _impl->_sent_cb = cb;
+    _impl->_sent_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onError(AcErrorHandler cb, void *arg) {
-  _impl->_error_cb = cb;
-  _impl->_error_cb_arg = arg;
+  if (_impl) {
+    _impl->_error_cb = cb;
+    _impl->_error_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onData(AcDataHandler cb, void *arg) {
-  _impl->_recv_cb = cb;
-  _impl->_recv_cb_arg = arg;
+  if (_impl) {
+    _impl->_recv_cb = cb;
+    _impl->_recv_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onPacket(AcPacketHandler cb, void *arg) {
-  _impl->_pb_cb = cb;
-  _impl->_pb_cb_arg = arg;
+  if (_impl) {
+    _impl->_pb_cb = cb;
+    _impl->_pb_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onTimeout(AcTimeoutHandler cb, void *arg) {
-  _impl->_timeout_cb = cb;
-  _impl->_timeout_cb_arg = arg;
+  if (_impl) {
+    _impl->_timeout_cb = cb;
+    _impl->_timeout_cb_arg = arg;
+  }
 }
 
 void AsyncClient::onPoll(AcConnectHandler cb, void *arg) {
-  _impl->_poll_cb = cb;
-  _impl->_poll_cb_arg = arg;
+  if (_impl) {
+    _impl->_poll_cb = cb;
+    _impl->_poll_cb_arg = arg;
+  }
 }
 
 /*
   Async TCP Server
  */
 
-AsyncServer::AsyncServer(ip_addr_t addr, uint16_t port) : _impl(std::make_shared<AsyncServerImpl>(this, addr, port)) {}
+AsyncServer::AsyncServer(ip_addr_t addr, uint16_t port) : _impl(make_shared_nothrow<AsyncServerImpl>(this, addr, port)) {}
 
 #ifdef ARDUINO
 AsyncServer::AsyncServer(IPAddress addr, uint16_t port) {
-  ip_addr_t a;
-#if ESP_IDF_VERSION_MAJOR < 5
-#if LWIP_IPV4 && LWIP_IPV6
-  a.type = IPADDR_TYPE_V4;
-  a.u_addr.ip4.addr = addr;
-#else
-  a.addr = addr;
-#endif
-#else
-  addr.to_ip_addr_t(&a);
-#endif
-  _impl = std::make_shared<AsyncServerImpl>(this, a, port);
+  _impl = make_shared_nothrow<AsyncServerImpl>(this, to_ip_addr(addr), port);
 }
-#if ESP_IDF_VERSION_MAJOR < 5 && __has_include(<IPv6Address.h>) && LWIP_IPV6
+#if ASYNC_TCP_HAS_IPV6ADDRESS
 AsyncServer::AsyncServer(IPv6Address addr, uint16_t port) {
-  auto ipaddr = static_cast<const uint32_t *>(addr);
-  ip_addr_t a = IPADDR6_INIT(ipaddr[0], ipaddr[1], ipaddr[2], ipaddr[3]);
-#if LWIP_IPV4 && LWIP_IPV6
-  a.type = IPADDR_TYPE_V6;
-#endif
-  _impl = std::make_shared<AsyncServerImpl>(this, a, port);
+  _impl = make_shared_nothrow<AsyncServerImpl>(this, to_ip_addr(addr), port);
 }
 #endif
 #endif
@@ -2141,34 +1630,45 @@ AsyncServer::AsyncServer(uint16_t port) {
 #else
   a.addr = INADDR_ANY;
 #endif
-  _impl = std::make_shared<AsyncServerImpl>(this, a, port);
+  _impl = make_shared_nothrow<AsyncServerImpl>(this, a, port);
 }
 
 AsyncServer::~AsyncServer() {
+  if (!_impl) {
+    return;
+  }
   _impl->end();
   // Detach: a connection accepted but not yet delivered still points at the implementation,
   // and this is how it learns there is no longer a server to hand it to.
-  queue_mutex_guard guard(queue_mutex_guard::if_created);
+  queue_guard guard(queue_guard::if_created);
   _impl->_facade = nullptr;
 }
 
 void AsyncServer::onClient(AcConnectHandler cb, void *arg) {
-  _impl->onClient(cb, arg);
+  if (_impl) {
+    _impl->onClient(cb, arg);
+  }
 }
 void AsyncServer::begin() {
-  _impl->begin();
+  if (_impl) {
+    _impl->begin();
+  }
 }
 void AsyncServer::end() {
-  _impl->end();
+  if (_impl) {
+    _impl->end();
+  }
 }
 void AsyncServer::setNoDelay(bool nodelay) {
-  _impl->setNoDelay(nodelay);
+  if (_impl) {
+    _impl->setNoDelay(nodelay);
+  }
 }
 bool AsyncServer::getNoDelay() const {
-  return _impl->getNoDelay();
+  return _impl && _impl->getNoDelay();
 }
 uint8_t AsyncServer::status() const {
-  return _impl->status();
+  return _impl ? _impl->status() : 0;
 }
 
 void AsyncServerImpl::begin() {
@@ -2176,7 +1676,7 @@ void AsyncServerImpl::begin() {
     return;
   }
 
-  if (!_start_async_task()) {
+  if (!async_task_start()) {
     async_tcp_log_e("failed to start task");
     return;
   }
@@ -2207,7 +1707,10 @@ void AsyncServerImpl::begin() {
       return err;
     }
 
-    tcp_pcb *listen_pcb = tcp_listen_with_backlog(pcb, ASYNCTCP_LISTEN_BACKLOG);
+    // With a cap, accepted connections keep their place in the backlog until we close them, so
+    // it bounds open connections.  Without one, it bounds only handshakes in progress.
+    const uint8_t backlog = CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS ? CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS : 5;
+    tcp_pcb *listen_pcb = tcp_listen_with_backlog(pcb, backlog);
     if (!listen_pcb) {
       // LwIP frees the original only on success; ours is still bound, and holds the
       // port reserved until we release it.
@@ -2246,14 +1749,14 @@ void AsyncServerImpl::end() {
     // Disown anything already accepted on the session we just closed.  Bumped inside the
     // transaction, so it is ordered against tcp_accept() rather than racing it, and under
     // the queue mutex, so it is ordered against the dequeue.
-    queue_mutex_guard guard(queue_mutex_guard::if_created);
+    queue_guard guard(queue_guard::if_created);
     ++_epoch;
     return ERR_OK;
   });
 }
 
 // runs on LwIP thread
-int8_t AsyncTCP_detail::tcp_accept(void *arg, tcp_pcb *pcb, int8_t err) {
+err_t AsyncTCP_detail::tcp_accept(void *arg, tcp_pcb *pcb, err_t err) {
   // Note LwIP return value semantics:
   //  - ERR_OK: delivery successful
   //  - ERR_ABRT: the connection was aborted, discard your reference
@@ -2285,17 +1788,26 @@ int8_t AsyncTCP_detail::tcp_accept(void *arg, tcp_pcb *pcb, int8_t err) {
   } else {
     tcp_nagle_enable(pcb);
   }
+#if CONFIG_ASYNC_TCP_MAX_SERVER_CONNECTIONS
+  tcp_backlog_delayed(pcb);  // hold its slot until we close it
+#endif
 
   // Allocate and initialize the AsyncClient implementation for this accepted connection.
   // The facade will be constructed by the async task when it processes this event -- if the connection
   // errors out prior to accept running, the event will be discarded and the implementation destroyed
   // as there's no API to inform the server of the error.
-  e->impl = std::make_shared<AsyncClientImpl>(nullptr);
+  e->impl = make_shared_nothrow<AsyncClientImpl>(nullptr);
+  if (!e->impl) {
+    async_tcp_log_e("_accept failed: couldn't allocate client");
+    delete e;
+    tcp_abort(pcb);
+    return ERR_ABRT;
+  }
   e->impl->_adopt(pcb);
   e->server = server->shared_from_this();  // Lock server impl in scope
   e->accept.epoch = server->_epoch;        // And remember in case it's end()ed
 
-  queue_mutex_guard guard;
+  queue_guard guard;
   _prepend_async_event(e);
   return ERR_OK;
 }
