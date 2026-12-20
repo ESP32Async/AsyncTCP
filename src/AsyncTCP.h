@@ -4,7 +4,7 @@
 #ifndef ASYNCTCP_H_
 #define ASYNCTCP_H_
 
-#include "AsyncTCPVersion.h"
+#include "asynctcp/priv/Version.h"
 #define ASYNCTCP_FORK_ESP32Async
 
 #include "asynctcp/AsyncClient.h"
