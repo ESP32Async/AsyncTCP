@@ -40,20 +40,21 @@ extern "C" {
     the lock was never created, and converts to false when it holds nothing.
   - queue_guard_init(): creates the lock; false if it cannot.
 
-  An async_task/ header provides:
+  An async_task/ header provides the hooks AsyncTCP.h declares for CONFIG_ASYNC_TCP_MANUAL_SERVICE:
 
-  - async_task_wake(): has the task call async_service_event() until it returns false.
-  - async_task_start(): calls queue_guard_init() and readies the task; false if either cannot.
+  - AsyncTCP_wake(): has the task call async_service_event() until it returns false.
+  - AsyncTCP_start(): readies the task; false if it cannot.
 */
 
 // Defined below: handles the next queued event.  False once the queue is empty.
 ASYNCTCP_ALWAYS_INLINE bool async_service_event();
 
-// Provided by the queue_guard/ header, for the async_task/ header.
-inline bool queue_guard_init();
-
 #include ASYNC_TCP_QUEUE_GUARD
 #include ASYNC_TCP_ASYNC_TASK
+
+static ASYNCTCP_NOINLINE bool async_task_start() {
+  return queue_guard_init() && AsyncTCP_start();
+}
 
 /*
   TCP poll interval is specified in terms of the TCP coarse timer interval, which is called twice a second
@@ -102,14 +103,14 @@ static inline void _send_async_event(lwip_tcp_event_packet_t *e) {
   ASYNCTCP_ASSERT(e != nullptr);
   ASYNCTCP_ASSERT(e->impl != nullptr);
   _async_queue.push_back(e);
-  async_task_wake();
+  AsyncTCP_wake();
 }
 
 static inline void _prepend_async_event(lwip_tcp_event_packet_t *e) {
   ASYNCTCP_ASSERT(e != nullptr);
   ASYNCTCP_ASSERT(e->impl != nullptr);
   _async_queue.push_front(e);
-  async_task_wake();
+  AsyncTCP_wake();
 }
 
 static inline lwip_tcp_event_packet_t *_get_async_event() {
@@ -200,13 +201,22 @@ ASYNCTCP_ALWAYS_INLINE bool async_service_event() {
 }
 
 #if CONFIG_ASYNC_TCP_MANUAL_SERVICE
-void AsyncTCP_service() {
-  // Peeks without the lock, so an idle call costs next to nothing.  Nothing is queued until
-  // async_task_start() has created the lock, and an event missed here waits for the next call.
-  if (!_async_queue.begin()) {
-    return;
+bool AsyncTCP_pending() {
+  // Nothing is queued until async_task_start() has created the lock.
+  return _async_queue.begin() != nullptr;
+}
+
+bool AsyncTCP_service(unsigned max_events) {
+  // Peeks first, so an idle call costs next to nothing.
+  if (!AsyncTCP_pending()) {
+    return false;
   }
-  for (unsigned n = CONFIG_ASYNC_TCP_SERVICE_BATCH; n && async_service_event(); --n) {}
+  for (; max_events; --max_events) {
+    if (!async_service_event()) {
+      return false;
+    }
+  }
+  return AsyncTCP_pending();
 }
 #endif
 

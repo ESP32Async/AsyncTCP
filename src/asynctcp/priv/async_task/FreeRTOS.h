@@ -33,7 +33,7 @@ inline TaskHandle_t &async_task_handle() {
 }
 
 // Wakes the service task to drain the queue.
-ASYNCTCP_ALWAYS_INLINE void async_task_wake() {
+ASYNCTCP_ALWAYS_INLINE void AsyncTCP_wake() {
   xTaskNotifyGive(async_task_handle());
 }
 
@@ -90,11 +90,7 @@ inline bool customTaskCreateUniversal(
   return xTaskCreate(pxTaskCode, pcName, usStackDepth, pvParameters, uxPriority, pxCreatedTask);
 }
 
-ASYNCTCP_NOINLINE bool async_task_start() {
-  if (!queue_guard_init()) {
-    return false;
-  }
-
+inline bool AsyncTCP_start() {
   if (!async_task_handle()) {
     customTaskCreateUniversal(
       async_task_main, "async_tcp", ASYNC_TCP_STACK_DEPTH, NULL, CONFIG_ASYNC_TCP_PRIORITY, &async_task_handle(), CONFIG_ASYNC_TCP_RUNNING_CORE

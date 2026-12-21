@@ -38,8 +38,8 @@
 #define CONFIG_ASYNC_TCP_MANUAL_SERVICE 0
 #endif
 
-// Most events one call of AsyncTCP_service(), or one run of the ESP8266 scheduler's task,
-// handles before returning; the rest wait for the next.  The FreeRTOS task drains the queue.
+// Most events AsyncTCP_service() handles by default, or one run of the ESP8266 scheduler's task
+// handles, before returning; the rest wait for the next.  The FreeRTOS task drains the queue.
 #ifndef CONFIG_ASYNC_TCP_SERVICE_BATCH
 #define CONFIG_ASYNC_TCP_SERVICE_BATCH 8
 #endif

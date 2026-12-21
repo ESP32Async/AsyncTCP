@@ -44,7 +44,7 @@ inline bool async_task_service() {
   return true;
 }
 
-ASYNCTCP_ALWAYS_INLINE void async_task_wake() {
+ASYNCTCP_ALWAYS_INLINE void AsyncTCP_wake() {
   if (!async_task_registered()) {
     async_task_registered() = schedule_recurrent_function_us(async_task_service, ASYNCTCP_SCHEDULER_INTERVAL_US, [] {
       return true;
@@ -53,6 +53,6 @@ ASYNCTCP_ALWAYS_INLINE void async_task_wake() {
   esp_schedule();
 }
 
-ASYNCTCP_ALWAYS_INLINE bool async_task_start() {
-  return queue_guard_init();
+ASYNCTCP_ALWAYS_INLINE bool AsyncTCP_start() {
+  return true;
 }

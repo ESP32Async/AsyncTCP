@@ -5,15 +5,16 @@
 
 // Chosen by asynctcp/priv/Platform.h, and included by AsyncTCP.cpp alone.
 
-#include "asynctcp/priv/Macros.h"
+#include "asynctcp/Manual.h"
 
 /*
   No async task at all: the application services the queue by calling AsyncTCP_service(), so
-  the callbacks run in its own context.  The outlier among async tasks.
+  the callbacks run in its own context.  These defaults suit an application that polls; one with
+  its own task defines the hooks to start and wake it.
 */
 
-ASYNCTCP_ALWAYS_INLINE void async_task_wake() {}
-
-ASYNCTCP_ALWAYS_INLINE bool async_task_start() {
-  return queue_guard_init();
+__attribute__((weak)) bool AsyncTCP_start() {
+  return true;
 }
+
+__attribute__((weak)) void AsyncTCP_wake() {}
