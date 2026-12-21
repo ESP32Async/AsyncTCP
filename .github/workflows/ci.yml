@@ -159,6 +159,8 @@ jobs:
 
       - run: PLATFORMIO_SRC_DIR=examples/Client PIO_BOARD=${{ matrix.board }} pio run -e ${{ matrix.env }}
       - run: PLATFORMIO_SRC_DIR=examples/FetchWebsite PIO_BOARD=${{ matrix.board }} pio run -e ${{ matrix.env }}
+      - if: startsWith(matrix.board, 'esp32')
+        run: PLATFORMIO_SRC_DIR=examples/ManualService PLATFORMIO_BUILD_FLAGS="-D CONFIG_ASYNC_TCP_MANUAL_SERVICE=1" PIO_BOARD=${{ matrix.board }} pio run -e ${{ matrix.env }}
 
   esp-idf:
     name: Build with ESP-IDF ${{ matrix.idf_ver }} for ${{ matrix.idf_target }}
