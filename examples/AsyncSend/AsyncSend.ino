@@ -36,8 +36,15 @@ Buffer received - next send in 2 sec
 
 #include <Arduino.h>
 #include <AsyncTCP.h>
+#if CONFIG_ASYNC_TCP_MANUAL_SERVICE
+#include <asynctcp/Manual.h>
+#endif
 #include <StreamString.h>
+#ifdef ESP8266
+#include <ESP8266WiFi.h>
+#else
 #include <WiFi.h>
+#endif
 #include <assert.h>
 
 #include <functional>
@@ -119,6 +126,10 @@ void setup() {
 }
 
 void loop() {
+#if CONFIG_ASYNC_TCP_MANUAL_SERVICE
+  AsyncTCP_service();  // runs the client's callbacks, here
+#endif
+
   switch (state) {
     case 0:
     {

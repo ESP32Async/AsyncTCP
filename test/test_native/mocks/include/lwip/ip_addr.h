@@ -38,6 +38,7 @@ typedef struct ip_addr {
   } while (0)
 
 #define ip_2_ip4(ipaddr)            (&((ipaddr)->u_addr.ip4))
+#define IP_IS_V4_VAL(ipaddr)        ((ipaddr).type == IPADDR_TYPE_V4)
 #define ip_addr_get_ip4_u32(ipaddr) ((ipaddr)->u_addr.ip4.addr)
 #define ip_addr_set_ip4_u32(ipaddr, val)       \
   do {                                         \
@@ -67,6 +68,7 @@ typedef ip4_addr_t ip_addr_t;
 #define IP_SET_TYPE(ipaddr, iptype)
 
 #define ip_2_ip4(ipaddr)                     (ipaddr)
+#define IP_IS_V4_VAL(ipaddr)                 1
 #define ip_addr_get_ip4_u32(ipaddr)          ip4_addr_get_u32(ip_2_ip4(ipaddr))
 #define ip_addr_set_ip4_u32(ipaddr, val)     ip4_addr_set_u32(ip_2_ip4(ipaddr), val)
 #define ip_addr_set_ip4_u32_val(ipaddr, val) ip_addr_set_ip4_u32(&(ipaddr), val)

@@ -31,10 +31,10 @@ cat library.properties | sed "s/version=.*/version=$ASYNCTCP_VERSION/g" > __libr
 echo "Updating library.json..."
 cat library.json | sed "s/^  \"version\":.*/  \"version\": \"$ASYNCTCP_VERSION\",/g" > __library.json && mv __library.json library.json
 
-echo "Updating src/AsyncTCPVersion.h..."
-cat src/AsyncTCPVersion.h | \
+echo "Updating src/asynctcp/priv/Version.h..."
+cat src/asynctcp/priv/Version.h | \
 sed "s/#define ASYNCTCP_VERSION_MAJOR.*/#define ASYNCTCP_VERSION_MAJOR $ASYNCTCP_VERSION_MAJOR/g" | \
 sed "s/#define ASYNCTCP_VERSION_MINOR.*/#define ASYNCTCP_VERSION_MINOR $ASYNCTCP_VERSION_MINOR/g" | \
-sed "s/#define ASYNCTCP_VERSION_PATCH.*/#define ASYNCTCP_VERSION_PATCH $ASYNCTCP_VERSION_PATCH/g" > src/__AsyncTCPVersion.h && mv src/__AsyncTCPVersion.h src/AsyncTCPVersion.h
+sed "s/#define ASYNCTCP_VERSION_PATCH.*/#define ASYNCTCP_VERSION_PATCH $ASYNCTCP_VERSION_PATCH/g" > src/asynctcp/priv/__Version.h && mv src/asynctcp/priv/__Version.h src/asynctcp/priv/Version.h
 
 exit 0

@@ -1,6 +1,10 @@
 // Simple intrusive list class
 #pragma once
 
+#include <cstddef>
+#include <type_traits>
+#include <utility>
+
 template<typename T> class SimpleIntrusiveList {
   static_assert(std::is_same<decltype(std::declval<T>().next), T *>::value, "Template type must have public 'T* next' member");
 
