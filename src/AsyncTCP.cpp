@@ -257,7 +257,7 @@ void AsyncTCP_detail::handle_async_event(lwip_tcp_event_packet_t *e) {
     // since we haven't constructed a facade for it yet.
     // Unwanted connections were discarded at dequeue.  One that errored before then had this
     // event purged; one that errors from there on is delivered, and its error event follows.
-    AsyncClient *c = new (std::nothrow) AsyncClient(e->impl);
+    AsyncClient *c = new (std::nothrow) AsyncClient(std::move(e->impl));
     if (c) {
       e->server->_accepted(c);
     } else {
