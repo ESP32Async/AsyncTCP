@@ -499,7 +499,7 @@ static err_t _tcp_recved(AsyncClientImpl *client, size_t len) {
   if (!client->_pcb) {
     return ERR_CONN;
   }
-  return with_tcp_core_lock([&]() -> err_t {
+  return with_tcp_core_lock([=]() -> err_t {
     if (!client->_pcb) {
       return ERR_CONN;
     }
@@ -636,7 +636,7 @@ bool AsyncClientImpl::connect(ip_addr_t addr, uint16_t port) {
   // One pass through the LwIP context for the whole sequence; see
   // _tcp_connect_in_context().  On failure it has already disposed of the pcb and cleared
   // _pcb, and no callbacks were raised.
-  const err_t err = with_tcp_core_lock([&]() -> err_t {
+  const err_t err = with_tcp_core_lock([ASYNCTCP_BY_VALUE, &addr]() -> err_t {
     const err_t err = _tcp_connect_in_context(this, &addr, port);
     if (err != ERR_OK) {
       _dispose_owed = false;  // nothing was promised; released while we still hold the lock
@@ -702,7 +702,7 @@ bool AsyncClientImpl::connect(const char *host, uint16_t port) {
   // thread, so a token published after dns_gethostbyname() returns could point at a lookup
   // the answer has already freed.
   dns_lookup *token = callback_state.get();
-  const err_t err = with_tcp_core_lock([&]() -> err_t {
+  const err_t err = with_tcp_core_lock([ASYNCTCP_BY_VALUE, &addr]() -> err_t {
     // Supersedes any lookup already outstanding; that one will find itself disowned.
     if (_dns_token) {
       _dns_token->client = nullptr;
@@ -761,7 +761,7 @@ void AsyncClientImpl::close() {
   // Unconditional: an outstanding lookup is also held by LwIP, and a queued error event
   // must be purged.  The notification is claimed here too, as _error() does, so an event
   // the async task has already taken off the queue cannot report this connection again.
-  with_tcp_core_lock([&]() -> err_t {
+  with_tcp_core_lock([ASYNCTCP_BY_VALUE, &owed]() -> err_t {
     _abandon_resolve(this);
     if (_pcb) {
       // Ack in this same pass.  Were the LwIP thread to run in between, the peer would get an
@@ -794,7 +794,7 @@ int8_t AsyncClientImpl::abort() {
   bool owed;
   // ERR_ABRT: the pcb was aborted.  ERR_OK: a queued error event was purged.
   // ERR_CONN: nothing to abort.
-  const int8_t err = with_tcp_core_lock([&]() -> err_t {
+  const int8_t err = with_tcp_core_lock([ASYNCTCP_BY_VALUE, &owed]() -> err_t {
     _abandon_resolve(this);
     owed = _dispose_owed;
     _dispose_owed = false;
@@ -845,7 +845,7 @@ size_t AsyncClientImpl::add(const char *data, size_t size, uint8_t apiflags) {
   if (size == 0 || data == NULL) {
     return 0;
   }
-  with_tcp_core_lock([&]() -> err_t {
+  with_tcp_core_lock([ASYNCTCP_BY_VALUE, &size]() -> err_t {
     if (!_pcb) {
       size = 0;
       return ERR_CONN;
@@ -857,7 +857,7 @@ size_t AsyncClientImpl::add(const char *data, size_t size, uint8_t apiflags) {
 }
 
 bool AsyncClientImpl::send() {
-  auto err = with_tcp_core_lock([&]() -> err_t {
+  auto err = with_tcp_core_lock([ASYNCTCP_BY_VALUE]() -> err_t {
     if (!_pcb) {
       return ERR_CONN;
     };
@@ -871,7 +871,7 @@ size_t AsyncClientImpl::write(const char *data, size_t size, uint8_t apiflags) {
     return 0;
   }
   size_t added = 0;
-  with_tcp_core_lock([&]() -> err_t {
+  with_tcp_core_lock([ASYNCTCP_BY_VALUE, &added]() -> err_t {
     if (_pcb) {
       added = _add_locked(data, size, apiflags);
       if (added) {
@@ -946,7 +946,7 @@ void AsyncClientImpl::_error(int8_t err) {
   // once this connection has been reported: the event is stale, and what is owed is the new
   // attempt's.
   bool owed;
-  with_tcp_core_lock([&]() -> err_t {
+  with_tcp_core_lock([ASYNCTCP_BY_VALUE, &owed]() -> err_t {
     owed = _dispose_owed && !_pcb && !_dns_token;
     if (owed) {
       _dispose_owed = false;
@@ -1108,7 +1108,7 @@ void AsyncClientImpl::setNoDelay(bool nodelay) const {
   if (!_pcb) {
     return;  // without a pcb, skip the lock: LwIP may not be started yet
   }
-  with_tcp_core_lock([&]() {
+  with_tcp_core_lock([ASYNCTCP_BY_VALUE]() {
     if (!_pcb) {
       return ERR_CONN;
     }
@@ -1132,7 +1132,7 @@ void AsyncClientImpl::setKeepAlive(uint32_t ms, uint8_t cnt) {
   if (!_pcb) {
     return;  // without a pcb, skip the lock: LwIP may not be started yet
   }
-  with_tcp_core_lock([&]() {
+  with_tcp_core_lock([ASYNCTCP_BY_VALUE]() {
     if (!_pcb) {
       return ERR_CONN;
     }
@@ -1699,7 +1699,7 @@ void AsyncServerImpl::begin() {
     could see a pcb bound but not listening, or listening with no accept callback and no
     argument, and _pcb itself was published in stages.
   */
-  auto err = with_tcp_core_lock([&]() -> err_t {
+  auto err = with_tcp_core_lock([ASYNCTCP_BY_VALUE]() -> err_t {
 #if LWIP_IPV4 && LWIP_IPV6
     tcp_pcb *pcb = tcp_new_ip_type(_addr.type);
 #else
@@ -1748,7 +1748,7 @@ void AsyncServerImpl::end() {
   // The mirror of begin(): stop listening, and disown anything accepted but not fully constructed
   // on the session we are closing.  Those connections are not torn down here to avoid racing with
   // the async thread; the async task drops them when it reaches them.
-  with_tcp_core_lock([&]() -> err_t {
+  with_tcp_core_lock([ASYNCTCP_BY_VALUE]() -> err_t {
     if (_pcb) {
       tcp_arg(_pcb, NULL);
       tcp_accept(_pcb, NULL);
