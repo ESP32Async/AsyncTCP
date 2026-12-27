@@ -4,6 +4,7 @@
 #pragma once
 
 #include <type_traits>
+#include <utility>
 
 extern "C" {
 #include "lwip/tcpip.h"
@@ -63,19 +64,15 @@ template<typename T> err_t with_tcp_core_lock(T &&func) {
   tcp_core_guard guard;
   return func();
 #else
-  // The functor is reached by pointer: a reference member would leave the struct without
-  // a default constructor, and it only has to outlive the call.
-  struct call_data {
-    struct tcpip_api_call_data call;  // must be first member
-    typename std::remove_reference<T>::type *f;
-  } data;
-  data.f = &func;
-  return tcpip_api_call(
-    // The lambda here constructs a C function which perfectly forwards the call to the functor.
-    +[](struct tcpip_api_call_data *c) -> err_t {
-      return (*reinterpret_cast<call_data *>(c)->f)();
-    },
-    &data.call
-  );
+  using F = typename std::remove_reference<T>::type;
+  struct call_data : tcpip_api_call_data {
+    F func;
+    explicit call_data(F &&f) : func(std::move(f)) {}
+    // Not a lambda: converting one to a function pointer emits its body twice.
+    static err_t run(struct tcpip_api_call_data *c) {
+      return static_cast<call_data *>(c)->func();
+    }
+  } data(std::move(func));
+  return tcpip_api_call(&call_data::run, &data);
 #endif
 }

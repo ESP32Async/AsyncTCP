@@ -25,3 +25,11 @@
 
 // For header functions on cold paths, which `inline` would otherwise invite into every caller.
 #define ASYNCTCP_NOINLINE __attribute__((noinline)) inline
+
+// Lambda capture default for member functions: everything by value, and `this`.
+// Before C++20, [=, this] is not valid and [=] alone captures `this`.
+#if __cplusplus <= 201703L
+#define ASYNCTCP_BY_VALUE =
+#else
+#define ASYNCTCP_BY_VALUE =, this
+#endif
